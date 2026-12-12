@@ -5372,6 +5372,28 @@ def generate_fusion_wrong_constant_models():
 
 generate_fusion_wrong_constant_models()
 
+# LayerNormalization subgraph with Pow(x - mean, 0) instead of Pow(x - mean, 2): must not be fused.
+def generate_layer_norm_pow0_no_fusion_model():
+    name = "layer_norm_pow0_no_fusion"
+    x = np.random.RandomState(0).uniform(-1.0, 1.0, (1, 4, 5)).astype(np.float32)
+    w, b = [np.random.RandomState(i).uniform(0.5, 1.5, 5).astype(np.float32) for i in (1, 2)]
+    const = lambda n, v: helper.make_node("Constant", [], [n], value=numpy_helper.from_array(np.array(v, dtype=np.float32)))
+    nodes = [helper.make_node("ReduceMean", ["x"], ["m"], axes=[-1]), helper.make_node("Sub", ["x", "m"], ["d"]),
+             const("p", 0.0), helper.make_node("Pow", ["d", "p"], ["pw"]),
+             helper.make_node("ReduceMean", ["pw"], ["v"], axes=[-1]), const("eps", 1e-5), helper.make_node("Add", ["v", "eps"], ["ve"]),
+             helper.make_node("Sqrt", ["ve"], ["s"]), helper.make_node("Div", ["d", "s"], ["n"]),
+             const("w", w), helper.make_node("Mul", ["n", "w"], ["nw"]), const("b", b), helper.make_node("Add", ["nw", "b"], ["y"])]
+    graph = helper.make_graph(nodes, name, [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(x.shape))])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), "models/" + name + ".onnx")
+    d = x - x.mean(axis=-1, keepdims=True)
+    y = d / np.sqrt(1.0 + 1e-5) * w + b
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y.astype(np.float32))
+    print("wrote", name)
+
+generate_layer_norm_pow0_no_fusion_model()
+
 # GELU subgraphs the graph simplifier must handle safely. gelu_value_float_swapped takes its
 # constants from Constant(value_float) and has the Add/Mul operands in the other order, and
 # gelu_approximation_swapped has the tanh form's constants as second inputs: both crashed the
