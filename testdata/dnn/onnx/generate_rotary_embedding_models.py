@@ -68,6 +68,41 @@ def save_rotary_chain_model(filename, depth=16):
     print(f"[ok] {filename} ({os.path.getsize(out_path)} bytes)")
 
 
+def save_rotary_if_subgraph_model(filename, x_dims, c_dims, pos_dims):
+    """If node whose then_branch runs a single RotaryEmbedding on outer-scope inputs."""
+    inputs = [
+        helper.make_tensor_value_info("COND", TensorProto.BOOL, [1]),
+        helper.make_tensor_value_info("X", TensorProto.FLOAT, x_dims),
+        helper.make_tensor_value_info("COS", TensorProto.FLOAT, c_dims),
+        helper.make_tensor_value_info("SIN", TensorProto.FLOAT, c_dims),
+        helper.make_tensor_value_info("POS", TensorProto.INT64, pos_dims),
+    ]
+    outputs = [helper.make_tensor_value_info("Y", TensorProto.FLOAT, x_dims)]
+    then_graph = helper.make_graph(
+        [helper.make_node("RotaryEmbedding", ["X", "COS", "SIN", "POS"], ["Y_then"], name="rope_then")],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("Y_then", TensorProto.FLOAT, x_dims)],
+    )
+    else_graph = helper.make_graph(
+        [helper.make_node("Identity", ["X"], ["Y_else"], name="id_else")],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("Y_else", TensorProto.FLOAT, x_dims)],
+    )
+    if_node = helper.make_node(
+        "If", ["COND"], ["Y"], name="if_rope",
+        then_branch=then_graph, else_branch=else_graph)
+    graph = helper.make_graph([if_node], os.path.splitext(filename)[0], inputs, outputs)
+    model = helper.make_model(
+        graph, opset_imports=[helper.make_opsetid("", 23)], producer_name="opencv-rotary-gen")
+    model.ir_version = 10
+    onnx.checker.check_model(model)
+    out_path = os.path.join(MODELS_DIR, filename)
+    onnx.save(model, out_path)
+    print(f"[ok] {filename} ({os.path.getsize(out_path)} bytes)")
+
+
 if __name__ == "__main__":
     os.makedirs(MODELS_DIR, exist_ok=True)
     B, H, S, D, Smax = 2, 4, 11, 32, 32
@@ -93,3 +128,8 @@ if __name__ == "__main__":
 
     # 16-layer 4D chain model for perf_layer.cpp
     save_rotary_chain_model("rotary_embedding_chain_16.onnx", depth=16)
+
+    # If subgraph with a single RotaryEmbedding in then_branch (tests CUDA errorFlag in subgraphs)
+    save_rotary_if_subgraph_model(
+        "rotary_embedding_if_subgraph.onnx",
+        [B, H, S, D], [Smax, D // 2], [B, S])
