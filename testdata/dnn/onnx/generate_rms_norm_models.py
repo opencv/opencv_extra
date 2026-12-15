@@ -89,5 +89,6 @@ if __name__ == "__main__":
     save_single_op_model("rms_norm_3d_axis1.onnx", "RMSNormalization", "", ["B", "H", "W"], ["H", "W"], axis=1)
     save_single_op_model("rms_norm_simplified.onnx", "SimplifiedLayerNormalization", "com.microsoft",
                          ["B", "T", "C"], ["C"], axis=-1)
+    save_chain_model("rms_norm_chain_16.onnx", depth=16)
     save_chain_model("rms_norm_chain_64.onnx", depth=64)
     save_prenorm_ffn_model("rms_norm_prenorm_ffn.onnx", blocks=2)
