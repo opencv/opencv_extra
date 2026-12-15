@@ -874,3 +874,363 @@ generate_matmul_integer("matmulinteger_a_zp_per_row", (11, 23), np.int8,
 generate_matmul_integer("matmulinteger_a_zp_per_row_nd", (2, 3, 5, 17), np.uint8,
                         random_int((3, 17, 7), 0, 255, np.uint8),
                         a_zp=random_int((2, 1, 5, 1), 100, 160, np.uint8), b_zp=np.uint8(130))
+
+
+def generate_qdq_fusion_models():
+    from onnx import helper, numpy_helper, TensorProto
+
+    def save_qdq(name, nodes, inits, inputs, outputs, opset=21):
+        graph = helper.make_graph(
+            nodes,
+            name,
+            [helper.make_tensor_value_info(n, dt, sh) for n, dt, sh in inputs],
+            [helper.make_tensor_value_info(n, dt, sh) for n, dt, sh in outputs],
+            [numpy_helper.from_array(arr, tname) for tname, arr in inits],
+        )
+        model = helper.make_model(
+            graph,
+            producer_name="github.com/opencv/opencv_extra",
+            opset_imports=[helper.make_opsetid("", opset)],
+            ir_version=8,
+        )
+        onnx.checker.check_model(model)
+        path = os.path.join("models", name + ".onnx")
+        onnx.save(model, path)
+        print(name, "qdq", len(nodes), "nodes")
+
+    def formula_s8(shape, salt=1):
+        n = int(np.prod(shape))
+        vals = [((i * 37 + salt) % 61) - 30 for i in range(n)]
+        return np.array(vals, dtype=np.int8).reshape(shape)
+
+    def f32(vals, shape=()):
+        return np.array(vals, dtype=np.float32).reshape(shape)
+
+    def s8_s(v):
+        return np.array(v, dtype=np.int8)
+
+    def u8_s(v):
+        return np.array(v, dtype=np.uint8)
+
+    def s32(vals, shape=()):
+        return np.array(vals, dtype=np.int32).reshape(shape)
+
+    F32 = TensorProto.FLOAT
+    I8 = TensorProto.INT8
+    I4 = getattr(TensorProto, "INT4", 22)
+
+    # 1. qdq_sym_conv_relu_s8 & export-q variant
+    for name, outs in [
+        ("qdq_sym_conv_relu_s8", [("y", F32, [1, 8, 6, 6])]),
+        ("qdq_sym_conv_relu_s8_export_q", [("y", F32, [1, 8, 6, 6]), ("x_q", I8, [1, 4, 6, 6])]),
+    ]:
+        save_qdq(
+            name,
+            nodes=[
+                helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"], output_dtype=I8),
+                helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+                helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"]),
+                helper.make_node("Conv", ["x_dq", "w_dq", "b"], ["c_out"], pads=[1, 1, 1, 1]),
+                helper.make_node("Relu", ["c_out"], ["r_out"]),
+                helper.make_node("QuantizeLinear", ["r_out", "y_sc"], ["y_q"], output_dtype=I8),
+                helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+            ],
+            inits=[
+                ("x_sc", f32(0.04)),
+                ("w_q", formula_s8((8, 4, 3, 3), 1)),
+                ("w_sc", f32(0.015)),
+                ("b", f32([0.1 * (i - 3) for i in range(8)], (8,))),
+                ("y_sc", f32(0.08)),
+            ],
+            inputs=[("x", F32, [1, 4, 6, 6])],
+            outputs=outs,
+        )
+
+    # 2. qdq_conv_relu_u8
+    save_qdq(
+        "qdq_conv_relu_u8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc", "x_zp"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc", "x_zp"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "w_zp"], ["w_dq"]),
+            helper.make_node("Conv", ["x_dq", "w_dq", "b"], ["c_out"], pads=[1, 1, 1, 1]),
+            helper.make_node("Relu", ["c_out"], ["r_out"]),
+            helper.make_node("QuantizeLinear", ["r_out", "y_sc", "y_zp"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc", "y_zp"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.03)),
+            ("x_zp", u8_s(120)),
+            ("w_q", formula_s8((8, 4, 3, 3), 7)),
+            ("w_sc", f32(0.02)),
+            ("w_zp", s8_s(0)),
+            ("b", f32([-0.4 + 0.15 * i for i in range(8)], (8,))),
+            ("y_sc", f32(0.05)),
+            ("y_zp", u8_s(15)),
+        ],
+        inputs=[("x", F32, [1, 4, 6, 6])],
+        outputs=[("y", F32, [1, 8, 6, 6])],
+    )
+
+    # 3. qdq_conv_dq_bias_s8
+    save_qdq(
+        "qdq_conv_dq_bias_s8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"]),
+            helper.make_node("DequantizeLinear", ["b_q", "b_sc", "b_zp"], ["b_dq"]),
+            helper.make_node("Conv", ["x_dq", "w_dq", "b_dq"], ["c_out"], pads=[1, 1, 1, 1]),
+            helper.make_node("Relu", ["c_out"], ["r_out"]),
+            helper.make_node("QuantizeLinear", ["r_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.04)),
+            ("w_q", formula_s8((8, 4, 3, 3), 31)),
+            ("w_sc", f32(0.015)),
+            ("b_q", s32([100 * (i - 3) for i in range(8)], (8,))),
+            ("b_sc", f32(0.001)),
+            ("b_zp", s32(0)),
+            ("y_sc", f32(0.08)),
+        ],
+        inputs=[("x", F32, [1, 4, 5, 5])],
+        outputs=[("y", F32, [1, 8, 5, 5])],
+    )
+
+    # 4. qdq_leaky_relu_s8
+    save_qdq(
+        "qdq_leaky_relu_s8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "sc"], ["x_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["x_q", "sc"], ["x_dq"]),
+            helper.make_node("LeakyRelu", ["x_dq"], ["r_out"], alpha=0.25),
+            helper.make_node("QuantizeLinear", ["r_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[("sc", f32(0.05)), ("y_sc", f32(0.05))],
+        inputs=[("x", F32, [1, 4, 3, 3])],
+        outputs=[("y", F32, [1, 4, 3, 3])],
+    )
+
+    # 5. qdq_conv_leaky_relu_s8
+    save_qdq(
+        "qdq_conv_leaky_relu_s8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc", "zp0"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc", "zp0"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "zp0"], ["w_dq"]),
+            helper.make_node("Conv", ["x_dq", "w_dq"], ["c_out"], pads=[1, 1, 1, 1]),
+            helper.make_node("LeakyRelu", ["c_out"], ["r_out"], alpha=0.2),
+            helper.make_node("QuantizeLinear", ["r_out", "y_sc", "zp0"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc", "zp0"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.05)),
+            ("w_sc", f32(0.02)),
+            ("y_sc", f32(0.05)),
+            ("zp0", s8_s(0)),
+            ("w_q", formula_s8((8, 4, 3, 3), 13)),
+        ],
+        inputs=[("x", F32, [1, 4, 5, 5])],
+        outputs=[("y", F32, [1, 8, 5, 5])],
+    )
+
+    # 6. qdq_int4_guard
+    save_qdq(
+        "qdq_int4_guard",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "sc"], ["x_q"], output_dtype=I4),
+            helper.make_node("DequantizeLinear", ["x_q", "sc"], ["x_dq"]),
+            helper.make_node("Relu", ["x_dq"], ["r_out"]),
+            helper.make_node("QuantizeLinear", ["r_out", "sc"], ["y_q"], output_dtype=I4),
+            helper.make_node("DequantizeLinear", ["y_q", "sc"], ["y"]),
+        ],
+        inits=[("sc", f32(0.5))],
+        inputs=[("x", F32, [1, 4, 2, 2])],
+        outputs=[("y", F32, [1, 4, 2, 2])],
+    )
+
+    # 7. qdq_gemm_scalar_bias
+    save_qdq(
+        "qdq_gemm_scalar_bias",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"], axis=0),
+            helper.make_node("Gemm", ["x_dq", "w_dq", "bias"], ["g_out"], alpha=0.5, beta=2.0, transB=1),
+            helper.make_node("QuantizeLinear", ["g_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.02)),
+            ("w_q", formula_s8((6, 4), 19)),
+            ("w_sc", f32([0.01 + 0.002 * i for i in range(6)], (6,))),
+            ("bias", f32([1.25], (1,))),
+            ("y_sc", f32(0.04)),
+        ],
+        inputs=[("x", F32, [3, 4])],
+        outputs=[("y", F32, [3, 6])],
+    )
+
+    # 8. qdq_gemm_column_bias
+    save_qdq(
+        "qdq_gemm_column_bias",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc", "zp0"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc", "zp0"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc", "zp0"], ["w_dq"]),
+            helper.make_node("Gemm", ["x_dq", "w_dq", "bias"], ["g_out"]),
+            helper.make_node("QuantizeLinear", ["g_out", "y_sc", "zp0"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc", "zp0"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.05)),
+            ("w_q", np.array([[1, -2, 3], [-1, 4, -2], [2, 1, -3]], dtype=np.int8)),
+            ("w_sc", f32(0.02)),
+            ("zp0", s8_s(0)),
+            ("bias", f32([1.0, -2.0, 3.5], (3, 1))),
+            ("y_sc", f32(0.05)),
+        ],
+        inputs=[("x", F32, [3, 3])],
+        outputs=[("y", F32, [3, 3])],
+    )
+
+    # 9. qdq_sym_matmul_u8_to_s8
+    save_qdq(
+        "qdq_sym_matmul_u8_to_s8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"]),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"]),
+            helper.make_node("MatMul", ["x_dq", "w_dq"], ["mm_out"]),
+            helper.make_node("Add", ["mm_out", "bias"], ["add_out"]),
+            helper.make_node("QuantizeLinear", ["add_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.02)),
+            ("w_q", formula_s8((4, 5), 23)),
+            ("w_sc", f32([0.01 + 0.002 * i for i in range(5)], (5,))),
+            ("bias", f32([-0.75], (1,))),
+            ("y_sc", f32(0.04)),
+        ],
+        inputs=[("x", F32, [2, 4])],
+        outputs=[("y", F32, [2, 5])],
+    )
+
+    # 10. qdq_sub_not_add
+    save_qdq(
+        "qdq_sub_not_add",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["a", "sc", "zp0"], ["a_q"]),
+            helper.make_node("DequantizeLinear", ["a_q", "sc", "zp0"], ["a_dq"]),
+            helper.make_node("QuantizeLinear", ["b", "sc", "zp0"], ["b_q"]),
+            helper.make_node("DequantizeLinear", ["b_q", "sc", "zp0"], ["b_dq"]),
+            helper.make_node("Sub", ["a_dq", "b_dq"], ["s_out"]),
+            helper.make_node("QuantizeLinear", ["s_out", "sc", "zp0"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "sc", "zp0"], ["y"]),
+        ],
+        inits=[("sc", f32(0.05)), ("zp0", s8_s(0))],
+        inputs=[("a", F32, [1, 4]), ("b", F32, [1, 4])],
+        outputs=[("y", F32, [1, 4])],
+    )
+
+    # 11. qdq_conv_shared_relu_branch
+    save_qdq(
+        "qdq_conv_shared_relu_branch",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"]),
+            helper.make_node("Conv", ["x_dq", "w_dq", "b"], ["c_out"], pads=[1, 1, 1, 1]),
+            helper.make_node("Relu", ["c_out"], ["r_out"]),
+            helper.make_node("QuantizeLinear", ["r_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.04)),
+            ("w_q", formula_s8((8, 4, 3, 3), 37)),
+            ("w_sc", f32(0.015)),
+            ("b", f32([0.1 * (i - 3) for i in range(8)], (8,))),
+            ("y_sc", f32(0.08)),
+        ],
+        inputs=[("x", F32, [1, 4, 5, 5])],
+        outputs=[("y", F32, [1, 8, 5, 5]), ("c_out", F32, [1, 8, 5, 5])],
+    )
+
+    # 12. qdq_sym_add_u8
+    save_qdq(
+        "qdq_sym_add_u8",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["a", "sc"], ["a_q"]),
+            helper.make_node("DequantizeLinear", ["a_q", "sc"], ["a_dq"]),
+            helper.make_node("QuantizeLinear", ["b", "sc"], ["b_q"]),
+            helper.make_node("DequantizeLinear", ["b_q", "sc"], ["b_dq"]),
+            helper.make_node("Add", ["a_dq", "b_dq"], ["s_out"]),
+            helper.make_node("QuantizeLinear", ["s_out", "sc"], ["y_q"]),
+            helper.make_node("DequantizeLinear", ["y_q", "sc"], ["y"]),
+        ],
+        inits=[("sc", f32(0.05))],
+        inputs=[("a", F32, [1, 4, 3, 3]), ("b", F32, [1, 4, 3, 3])],
+        outputs=[("y", F32, [1, 4, 3, 3])],
+    )
+
+    # 13. qdq_add3_relu_s8, qdq_add3_relu_u8, qdq_sym_add_relu_s8, qdq_add3_leaky_relu_s8, qdq_add3_relu_requant_u8
+    for name, in_names, zp_fn, in_zp, mid_zp, y_zp, sym_s8, alpha in [
+        ("qdq_add3_relu_s8", ["a", "b", "c"], s8_s, -10, -10, -10, False, None),
+        ("qdq_add3_relu_u8", ["a", "b", "c"], u8_s, 120, 110, 110, False, None),
+        ("qdq_sym_add_relu_s8", ["a", "b"], None, 0, 0, 0, True, None),
+        ("qdq_add3_leaky_relu_s8", ["a", "b", "c"], s8_s, -10, -10, -10, False, 0.2),
+        ("qdq_add3_relu_requant_u8", ["a", "b", "c"], u8_s, 120, 110, 5, False, None),
+    ]:
+        nodes = []
+        dq_outs = []
+        for xn in in_names:
+            q_args = [xn, "in_sc"] if sym_s8 else [xn, "in_sc", "in_zp"]
+            q_kw = {"output_dtype": I8} if sym_s8 else {}
+            nodes.append(helper.make_node("QuantizeLinear", q_args, [xn + "_q"], **q_kw))
+            dq_args = [xn + "_q", "in_sc"] if sym_s8 else [xn + "_q", "in_sc", "in_zp"]
+            nodes.append(helper.make_node("DequantizeLinear", dq_args, [xn + "_dq"]))
+            dq_outs.append(xn + "_dq")
+        elt_op = "Sum" if len(in_names) > 2 else "Add"
+        nodes.append(helper.make_node(elt_op, dq_outs, ["s_out"]))
+        nodes.append(helper.make_node(
+            "QuantizeLinear",
+            ["s_out", "mid_sc"] if sym_s8 else ["s_out", "mid_sc", "mid_zp"],
+            ["mid_q"],
+            **({"output_dtype": I8} if sym_s8 else {}),
+        ))
+        nodes.append(helper.make_node(
+            "DequantizeLinear",
+            ["mid_q", "mid_sc"] if sym_s8 else ["mid_q", "mid_sc", "mid_zp"],
+            ["mid_dq"],
+        ))
+        if alpha is None:
+            nodes.append(helper.make_node("Relu", ["mid_dq"], ["r_out"]))
+        else:
+            nodes.append(helper.make_node("LeakyRelu", ["mid_dq"], ["r_out"], alpha=alpha))
+        nodes.append(helper.make_node(
+            "QuantizeLinear",
+            ["r_out", "y_sc"] if sym_s8 else ["r_out", "y_sc", "y_zp"],
+            ["y_q"],
+            **({"output_dtype": I8} if sym_s8 else {}),
+        ))
+        nodes.append(helper.make_node(
+            "DequantizeLinear",
+            ["y_q", "y_sc"] if sym_s8 else ["y_q", "y_sc", "y_zp"],
+            ["y"],
+        ))
+        inits = [("in_sc", f32(0.05)), ("mid_sc", f32(0.08)), ("y_sc", f32(0.08))]
+        if not sym_s8:
+            inits += [("in_zp", zp_fn(in_zp)), ("mid_zp", zp_fn(mid_zp)), ("y_zp", zp_fn(y_zp))]
+        save_qdq(
+            name,
+            nodes=nodes,
+            inits=inits,
+            inputs=[(xn, F32, [1, 4, 3, 3]) for xn in in_names],
+            outputs=[("y", F32, [1, 4, 3, 3])],
+        )
+
+
+generate_qdq_fusion_models()
