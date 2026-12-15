@@ -5408,3 +5408,41 @@ def generate_layer_norm_eps_value_float_model():
     print("wrote", name)
 
 generate_layer_norm_eps_value_float_model()
+
+# attention.onnx with int32 Slice starts/ends/axes (the AttentionSubgraph must still fuse), and a LayerNorm
+# whose epsilon is the first input of the commutative Add.
+def generate_int32_slice_and_eps_first_models():
+    name = "attention_int32_slice"
+    model = onnx.load("models/attention.onnx")
+    slice_inputs = {i for n in model.graph.node if n.op_type == "Slice" for i in n.input[1:]}
+    for n in model.graph.node:
+        if n.op_type == "Constant" and n.output[0] in slice_inputs:
+            assert all(c.op_type == "Slice" for c in model.graph.node if n.output[0] in c.input)
+            arr = numpy_helper.to_array(n.attribute[0].t).astype(np.int32)
+            n.attribute[0].t.CopyFrom(numpy_helper.from_array(arr, n.output[0]))
+    onnx.checker.check_model(model)
+    onnx.save(model, "models/" + name + ".onnx")
+    for kind in ("input", "output"):
+        np.save("data/%s_%s.npy" % (kind, name), np.load("data/%s_attention.npy" % kind))
+    print("wrote", name)
+
+    name = "layer_norm_eps_first"
+    x = np.random.RandomState(0).uniform(-1.0, 1.0, (1, 4, 5)).astype(np.float32)
+    w, b = [np.random.RandomState(i).uniform(0.5, 1.5, 5).astype(np.float32) for i in (1, 2)]
+    const = lambda n, v: helper.make_node("Constant", [], [n], value=numpy_helper.from_array(np.array(v, dtype=np.float32)))
+    nodes = [helper.make_node("ReduceMean", ["x"], ["m"], axes=[-1]), helper.make_node("Sub", ["x", "m"], ["d"]),
+             const("p", 2.0), helper.make_node("Pow", ["d", "p"], ["pw"]),
+             helper.make_node("ReduceMean", ["pw"], ["v"], axes=[-1]),
+             const("eps", 1e-5), helper.make_node("Add", ["eps", "v"], ["ve"]),
+             helper.make_node("Sqrt", ["ve"], ["s"]), helper.make_node("Div", ["d", "s"], ["n"]),
+             const("w", w), helper.make_node("Mul", ["n", "w"], ["nw"]), const("b", b), helper.make_node("Add", ["nw", "b"], ["y"])]
+    graph = helper.make_graph(nodes, name, [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(x.shape))])
+    onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)]), "models/" + name + ".onnx")
+    d = x - x.mean(axis=-1, keepdims=True)
+    y = d / np.sqrt((d * d).mean(axis=-1, keepdims=True) + 1e-5) * w + b
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y.astype(np.float32))
+    print("wrote", name)
+
+generate_int32_slice_and_eps_first_models()
