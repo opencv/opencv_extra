@@ -898,13 +898,13 @@ def dynamic_matmul_integer(k, n, a_zp="x_zero_point", weight_scale=True, bias=Tr
         nodes.append(helper.make_node("Add", ["bias", "y0"], ["y"]))
     return inits, nodes
 
-def save_with_onnxruntime_reference(name, nodes, inits, x_shape, out, out_dims, save_data=True):
+def save_with_onnxruntime_reference(name, nodes, inits, x_shape, out, out_dims, save_data=True, opset=13):
     from onnx import helper, TensorProto
     graph = helper.make_graph(nodes, name, [helper.make_tensor_value_info("x", TensorProto.FLOAT,
                                                                           ["b", "s", x_shape[-1]])],
                               [helper.make_tensor_value_info(out, TensorProto.FLOAT, out_dims)], inits)
     model = helper.make_model(graph, producer_name="github.com/opencv/opencv_extra",
-                              opset_imports=[helper.make_opsetid("", 13)], ir_version=7)
+                              opset_imports=[helper.make_opsetid("", opset)], ir_version=7)
     onnx.checker.check_model(model)
     model_path = os.path.join("models", name + ".onnx")
     onnx.save(model, model_path)
@@ -921,7 +921,7 @@ def save_with_onnxruntime_reference(name, nodes, inits, x_shape, out, out_dims, 
     print(name, "input", x.shape, "output", y.shape)
 
 def generate_matmul_integer_head_split(name, x_shape, n, spec, heads=0, head_dim=0, weight_scale=True,
-                                       bias=True, save_data=True):
+                                       bias=True, save_data=True, allowzero=0):
     # the projection followed by Reshape -> Transpose(0, 2, 1, 3), as in an attention block of a dynamically
     # quantized transformer such as TrOCR; with spec None the Reshape shape [B, S, heads, head_dim] is computed
     # from x's shape at runtime, as exported transformers do
@@ -937,9 +937,12 @@ def generate_matmul_integer_head_split(name, x_shape, n, spec, heads=0, head_dim
                   helper.make_node("Concat", ["batch", "seq", "head_dims"], ["spec"], axis=0)]
     else:
         inits.append(numpy_helper.from_array(np.array(spec, np.int64), "spec"))
-    nodes += [helper.make_node("Reshape", ["y", "spec"], ["r"]),
+    # allowzero needs opset 14
+    reshape_attrs = {"allowzero": allowzero} if allowzero else {}
+    nodes += [helper.make_node("Reshape", ["y", "spec"], ["r"], **reshape_attrs),
               helper.make_node("Transpose", ["r"], ["out"], perm=[0, 2, 1, 3])]
-    save_with_onnxruntime_reference(name, nodes, inits, x_shape, "out", ["d0", "d1", "d2", "d3"], save_data)
+    save_with_onnxruntime_reference(name, nodes, inits, x_shape, "out", ["d0", "d1", "d2", "d3"], save_data,
+                                    14 if allowzero else 13)
 
 def generate_matmul_integer_own_zero_point(name, x_shape, n, a_zp):
     # the projection with MatMulInteger given a constant a_zero_point, or none when a_zp is None, instead of
@@ -1017,3 +1020,7 @@ generate_matmul_integer_head_split("matmulinteger_fusion_head_split_dql_scale_no
 # perf model only: a cross-attention K/V projection of TrOCR, 768 features into 12 heads of 64
 generate_matmul_integer_head_split("matmulinteger_head_split_block", (1, 577, 768), 768, None, 12, 64,
                                    save_data=False)
+# under allowzero a 0 in the shape is a zero-size axis, which the fused layer doesn't support, so the
+# Reshape and Transpose stay
+generate_matmul_integer_head_split("matmulinteger_fusion_head_split_allowzero", (2, 5, 40), 64, [2, 5, 4, 16],
+                                   allowzero=1)
