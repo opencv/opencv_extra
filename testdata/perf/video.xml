@@ -12858,8 +12858,6 @@
       <y>0</y>
       <val>0.</val></rng2></err></Path_Idx_Cn_NPoints_WSize_Deriv_OpticalFlowPyrLK_self--OpticalFlowPyrLK_self----cv-optflow-frames-VGA_-02d-png---1--1---15--15---11--true->
  <!-- resumed -->
- <!-- resumed -->
-
 <ECCPerfTest_findTransformECC--findTransformECC---MOTION_TRANSLATION--IMREAD_GRAYSCALE->
   <warpMat>
     <kind>65536</kind>
@@ -12889,8 +12887,8 @@
       <cols>3</cols>
       <dt>f</dt>
       <data>
-        0.999907911 0.0135696558 -1.94013417 -0.0135696558 0.999907911
-        5.27542734</data></val></warpMat></ECCPerfTest_findTransformECC--findTransformECC---MOTION_EUCLIDEAN--IMREAD_GRAYSCALE->
+        0.99991107 0.0133376196 -1.91732323 -0.0133376196 0.99991107
+        5.24304104</data></val></warpMat></ECCPerfTest_findTransformECC--findTransformECC---MOTION_EUCLIDEAN--IMREAD_GRAYSCALE->
 <ECCPerfTest_findTransformECC--findTransformECC---MOTION_EUCLIDEAN--IMREAD_COLOR->
   <warpMat>
     <kind>65536</kind>
@@ -12900,8 +12898,8 @@
       <cols>3</cols>
       <dt>f</dt>
       <data>
-        0.999907911 0.013569545 -1.94011176 -0.013569545 0.999907911
-        5.27540588</data></val></warpMat></ECCPerfTest_findTransformECC--findTransformECC---MOTION_EUCLIDEAN--IMREAD_COLOR->
+        0.99991107 0.0133376131 -1.91732323 -0.0133376131 0.99991107
+        5.24304008</data></val></warpMat></ECCPerfTest_findTransformECC--findTransformECC---MOTION_EUCLIDEAN--IMREAD_COLOR->
 <ECCPerfTest_findTransformECC--findTransformECC---MOTION_AFFINE--IMREAD_GRAYSCALE->
   <warpMat>
     <kind>65536</kind>
