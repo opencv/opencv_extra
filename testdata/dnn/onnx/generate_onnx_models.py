@@ -5325,7 +5325,29 @@ def generate_fusion_wrong_constant_models():
     rng = np.random.RandomState(1)
     w, b, mean, var = [rng.uniform(0.5, 1.5, 3).astype(np.float32) for _ in range(4)]
     s = np.sqrt((x ** 3).sum(axis=1, keepdims=True))
+    s2 = (x * x).sum(axis=1, keepdims=True)
+    square_sum = [helper.make_node("Mul", ["x", "x"], ["sq"]), helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1)]
+    inv_sqrt = [helper.make_node("Sqrt", ["c"], ["r"]), const("one", 1.0), helper.make_node("Div", ["one", "r"], ["d"]),
+                helper.make_node("Mul", ["x", "d"], ["y"])]
     models = {
+        # The epsilon or clip limits are too large to be dropped by the fused Normalize layer.
+        "normalize_add_eps1_no_fusion": (11, [const("p", 2.0), helper.make_node("Pow", ["x", "p"], ["sq"]),
+                                              helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
+                                              helper.make_node("Sqrt", ["s"], ["r"]), const("e", 1.0),
+                                              helper.make_node("Add", ["r", "e"], ["a"]), helper.make_node("Div", ["x", "a"], ["y"])],
+                                         x / (np.sqrt(s2) + 1.0)),
+        "normalize_max_eps4_no_fusion": (11, square_sum + [const("e", 4.0), helper.make_node("Max", ["s", "e"], ["c"]),
+                                                           helper.make_node("Sqrt", ["c"], ["r"]), helper.make_node("Reciprocal", ["r"], ["d"]),
+                                                           helper.make_node("Mul", ["x", "d"], ["y"])],
+                                         x / np.sqrt(np.maximum(s2, 4.0))),
+        "normalize_clip_min4_no_fusion": (10, square_sum + [helper.make_node("Clip", ["s"], ["c"], min=4.0)] + inv_sqrt,
+                                          x / np.sqrt(np.maximum(s2, 4.0))),
+        "normalize_clip_max2_no_fusion": (10, square_sum + [helper.make_node("Clip", ["s"], ["c"], min=1e-12, max=2.0)] + inv_sqrt,
+                                          x / np.sqrt(np.minimum(s2, 2.0))),
+        "normalize_l2_clip_min2_no_fusion": (12, [helper.make_node("ReduceL2", ["x"], ["n"], axes=[1], keepdims=1), const("lo", 2.0),
+                                                  helper.make_node("Clip", ["n", "lo", ""], ["c"]), const("shape", x.shape, np.int64),
+                                                  helper.make_node("Expand", ["c", "shape"], ["ex"]), helper.make_node("Div", ["x", "ex"], ["y"])],
+                                             x / np.maximum(np.sqrt(s2), 2.0)),
         "normalize_pow3_no_fusion": (11, [const("p", 3.0), helper.make_node("Pow", ["x", "p"], ["sq"]),
                                           helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
                                           helper.make_node("Sqrt", ["s"], ["r"]), const("e", 1e-12),
@@ -5333,7 +5355,7 @@ def generate_fusion_wrong_constant_models():
                                      x / (s + 1e-12)),
         "normalize_numerator2_no_fusion": (10, [helper.make_node("Mul", ["x", "x"], ["sq"]),
                                                 helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
-                                                helper.make_node("Clip", ["s"], ["c"], min=1e-12, max=1e12),
+                                                helper.make_node("Clip", ["s"], ["c"], min=1e-12),
                                                 helper.make_node("Sqrt", ["c"], ["r"]), const("one", 2.0),
                                                 helper.make_node("Div", ["one", "r"], ["d"]), helper.make_node("Mul", ["x", "d"], ["y"])],
                                            2.0 * x / np.sqrt((x * x).sum(axis=1, keepdims=True))),
