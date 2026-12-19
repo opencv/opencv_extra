@@ -5421,3 +5421,45 @@ def generate_gelu_subgraph_constants_models():
         print("wrote", name)
 
 generate_gelu_subgraph_constants_models()
+
+def generate_split_default_axis_models():
+    # Split without an axis attribute: ONNX splits along axis 0 by default.
+    # torch.onnx.export always writes the axis, so these graphs are built by hand.
+    # The outputs are concatenated in a different order or along another axis,
+    # so the test output differs from the input and from a split along axis 1.
+
+    # Two equal parts of a [2, 4, 6] input, concatenated along the last axis: [1, 4, 12].
+    name = "split_default_axis"
+    x = np.arange(2 * 4 * 6, dtype=np.float32).reshape(2, 4, 6)
+    nodes = [helper.make_node("Split", ["x"], ["a", "b"]),
+             helper.make_node("Concat", ["a", "b"], ["y"], axis=2)]
+    y = np.concatenate(np.split(x, 2, axis=0), axis=2)
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y)
+    print("wrote", name)
+
+    # Sizes [1, 3] from the 'split' input on a [4, 6] input, concatenated in reverse order: rows 1, 2, 3, 0.
+    name = "split_default_axis_sizes"
+    x = np.arange(4 * 6, dtype=np.float32).reshape(4, 6)
+    nodes = [helper.make_node("Split", ["x", "sizes"], ["a", "b"]),
+             helper.make_node("Concat", ["b", "a"], ["y"], axis=0)]
+    a, b = np.split(x, [1], axis=0)
+    y = np.concatenate([b, a], axis=0)
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))],
+                              initializer=[numpy_helper.from_array(np.array([1, 3], dtype=np.int64), "sizes")])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y)
+    print("wrote", name)
+
+generate_split_default_axis_models()
