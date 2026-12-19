@@ -5330,24 +5330,9 @@ def generate_fusion_wrong_constant_models():
     inv_sqrt = [helper.make_node("Sqrt", ["c"], ["r"]), const("one", 1.0), helper.make_node("Div", ["one", "r"], ["d"]),
                 helper.make_node("Mul", ["x", "d"], ["y"])]
     models = {
-        # The epsilon or clip limits are too large to be dropped by the fused Normalize layer.
-        "normalize_add_eps1_no_fusion": (11, [const("p", 2.0), helper.make_node("Pow", ["x", "p"], ["sq"]),
-                                              helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
-                                              helper.make_node("Sqrt", ["s"], ["r"]), const("e", 1.0),
-                                              helper.make_node("Add", ["r", "e"], ["a"]), helper.make_node("Div", ["x", "a"], ["y"])],
-                                         x / (np.sqrt(s2) + 1.0)),
-        "normalize_max_eps4_no_fusion": (11, square_sum + [const("e", 4.0), helper.make_node("Max", ["s", "e"], ["c"]),
-                                                           helper.make_node("Sqrt", ["c"], ["r"]), helper.make_node("Reciprocal", ["r"], ["d"]),
-                                                           helper.make_node("Mul", ["x", "d"], ["y"])],
-                                         x / np.sqrt(np.maximum(s2, 4.0))),
-        "normalize_clip_min4_no_fusion": (10, square_sum + [helper.make_node("Clip", ["s"], ["c"], min=4.0)] + inv_sqrt,
-                                          x / np.sqrt(np.maximum(s2, 4.0))),
+        # A finite upper clip limit is not supported by the fused Normalize layer.
         "normalize_clip_max2_no_fusion": (10, square_sum + [helper.make_node("Clip", ["s"], ["c"], min=1e-12, max=2.0)] + inv_sqrt,
                                           x / np.sqrt(np.minimum(s2, 2.0))),
-        "normalize_l2_clip_min2_no_fusion": (12, [helper.make_node("ReduceL2", ["x"], ["n"], axes=[1], keepdims=1), const("lo", 2.0),
-                                                  helper.make_node("Clip", ["n", "lo", ""], ["c"]), const("shape", x.shape, np.int64),
-                                                  helper.make_node("Expand", ["c", "shape"], ["ex"]), helper.make_node("Div", ["x", "ex"], ["y"])],
-                                             x / np.maximum(np.sqrt(s2), 2.0)),
         "normalize_pow3_no_fusion": (11, [const("p", 3.0), helper.make_node("Pow", ["x", "p"], ["sq"]),
                                           helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
                                           helper.make_node("Sqrt", ["s"], ["r"]), const("e", 1e-12),
@@ -5393,6 +5378,53 @@ def generate_fusion_wrong_constant_models():
     print("wrote", name)
 
 generate_fusion_wrong_constant_models()
+
+# The fused Normalize layer must apply the epsilon of the graph, also to inputs which are small compared to it.
+def generate_normalize_epsilon_models():
+    x = np.random.RandomState(0).uniform(0.2, 2.0, (2, 3, 4)).astype(np.float32)
+    const = lambda name, v, dt=np.float32: helper.make_node("Constant", [], [name], value=numpy_helper.from_array(np.array(v, dtype=dt)))
+    square_sum = [helper.make_node("Mul", ["x", "x"], ["sq"]), helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1)]
+    norm = lambda v: np.sqrt((v.astype(np.float64) ** 2).sum(axis=1, keepdims=True))
+    # x / (norm + eps)
+    add = lambda v, eps: (11, v, [const("p", 2.0), helper.make_node("Pow", ["x", "p"], ["sq"]),
+                                  helper.make_node("ReduceSum", ["sq"], ["s"], axes=[1], keepdims=1),
+                                  helper.make_node("Sqrt", ["s"], ["r"]), const("e", eps),
+                                  helper.make_node("Add", ["r", "e"], ["a"]), helper.make_node("Div", ["x", "a"], ["y"])],
+                          v / (norm(v) + eps))
+    # x / sqrt(max(norm^2, eps))
+    max_ = lambda v, eps: (11, v, square_sum + [const("e", eps), helper.make_node("Max", ["s", "e"], ["c"]),
+                                                helper.make_node("Sqrt", ["c"], ["r"]), helper.make_node("Reciprocal", ["r"], ["d"]),
+                                                helper.make_node("Mul", ["x", "d"], ["y"])],
+                           v / np.sqrt(np.maximum(norm(v) ** 2, eps)))
+    clip = lambda v, eps: (10, v, square_sum + [helper.make_node("Clip", ["s"], ["c"], min=eps), helper.make_node("Sqrt", ["c"], ["r"]),
+                                                const("one", 1.0), helper.make_node("Div", ["one", "r"], ["d"]),
+                                                helper.make_node("Mul", ["x", "d"], ["y"])],
+                           v / np.sqrt(np.maximum(norm(v) ** 2, eps)))
+    # x / max(norm, eps)
+    l2_clip = lambda v, eps: (12, v, [helper.make_node("ReduceL2", ["x"], ["n"], axes=[1], keepdims=1), const("lo", eps),
+                                      helper.make_node("Clip", ["n", "lo", ""], ["c"]), const("shape", v.shape, np.int64),
+                                      helper.make_node("Expand", ["c", "shape"], ["ex"]), helper.make_node("Div", ["x", "ex"], ["y"])],
+                              v / np.maximum(norm(v), eps))
+    tiny = x * np.float32(5e-8)
+    models = {
+        "normalize_add_eps1": add(x, 1.0),
+        "normalize_max_eps4": max_(x, 4.0),
+        "normalize_clip_min4": clip(x, 4.0),
+        "normalize_l2_clip_min2": l2_clip(x, 2.0),
+        "normalize_add_tiny_input": add(tiny, 1e-6),
+        "normalize_max_tiny_input": max_(tiny, 1e-12),
+        "normalize_clip_tiny_input": clip(tiny, 1e-12),
+        "normalize_l2_clip_tiny_input": l2_clip(tiny, 1e-6),
+    }
+    for name, (opset, v, nodes, y) in models.items():
+        graph = helper.make_graph(nodes, name, [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(v.shape))],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(v.shape))])
+        onnx.save(helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)]), "models/" + name + ".onnx")
+        np.save("data/input_%s.npy" % name, v)
+        np.save("data/output_%s.npy" % name, y.astype(np.float32))
+        print("wrote", name)
+
+generate_normalize_epsilon_models()
 
 # LayerNormalization subgraph with Pow(x - mean, 0) instead of Pow(x - mean, 2): must not be fused.
 def generate_layer_norm_pow0_no_fusion_model():
