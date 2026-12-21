@@ -5358,3 +5358,52 @@ def generate_split_default_axis_models():
     print("wrote", name)
 
 generate_split_default_axis_models()
+
+def generate_const_input_block_layout_models():
+    # y = x + Op(P), where P is an initializer: the op has only constant inputs, so
+    # constant folding runs it on the plain constant tensor. Conv, ConvTranspose,
+    # MaxPool and LpPool expect block layout there. The references are computed in numpy.
+    rng = np.random.default_rng(0)
+    P = rng.standard_normal((1, 2, 4, 4)).astype(np.float32)
+
+    def save(name, nodes, initializers, c):
+        x = rng.standard_normal(c.shape).astype(np.float32)
+        graph = helper.make_graph(nodes + [helper.make_node("Add", ["x", "c"], ["y"])], name,
+                                  [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(c.shape))],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(c.shape))],
+                                  initializer=[numpy_helper.from_array(P, "P")] + initializers)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+        model.ir_version = 8
+        onnx.save(model, "models/" + name + ".onnx")
+        np.save("data/input_%s.npy" % name, x)
+        np.save("data/output_%s.npy" % name, x + c)
+        print("wrote", name)
+
+    # Conv 3x3 with padding 1: 2 -> 3 channels.
+    W = rng.standard_normal((3, 2, 3, 3)).astype(np.float32)
+    Pp = np.pad(P, ((0, 0), (0, 0), (1, 1), (1, 1)))
+    c = np.zeros((1, 3, 4, 4), np.float32)
+    for i in range(4):
+        for j in range(4):
+            c[0, :, i, j] = np.einsum("ckl,ockl->o", Pp[0, :, i:i + 3, j:j + 3], W)
+    save("conv_const_input",
+         [helper.make_node("Conv", ["P", "W"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1])],
+         [numpy_helper.from_array(W, "W")], c)
+
+    # ConvTranspose 2x2 with stride 2: 2 -> 3 channels, 4x4 -> 8x8.
+    W = rng.standard_normal((2, 3, 2, 2)).astype(np.float32)
+    c = np.einsum("cij,coab->oiajb", P[0], W).reshape(1, 3, 8, 8)
+    save("conv_transpose_const_input",
+         [helper.make_node("ConvTranspose", ["P", "W"], ["c"], kernel_shape=[2, 2], strides=[2, 2])],
+         [numpy_helper.from_array(W, "W")], c)
+
+    # MaxPool and LpPool (p = 2), 2x2 windows with stride 2: 4x4 -> 2x2.
+    windows = P.reshape(1, 2, 2, 2, 2, 2).transpose(0, 1, 2, 4, 3, 5).reshape(1, 2, 2, 2, 4)
+    save("maxpool_const_input",
+         [helper.make_node("MaxPool", ["P"], ["c"], kernel_shape=[2, 2], strides=[2, 2])],
+         [], windows.max(axis=-1))
+    save("lppool_const_input",
+         [helper.make_node("LpPool", ["P"], ["c"], kernel_shape=[2, 2], strides=[2, 2], p=2)],
+         [], np.sqrt((windows ** 2).sum(axis=-1)))
+
+generate_const_input_block_layout_models()
