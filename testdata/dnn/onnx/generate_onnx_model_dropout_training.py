@@ -36,4 +36,33 @@ def make_two_seedless_dropouts_model(path):
     onnx.save(model, path)
 
 
+def make_seedless_dropout_on_initializer_model(path):
+    # A seedless training-mode Dropout whose inputs are all initializers. It must draw a new
+    # mask on every forward, so it must not be constant-folded at load time.
+    nodes = [
+        helper.make_node("Dropout", ["p", "ratio", "training_mode"], ["d"], name="dropout"),
+        helper.make_node("Add", ["x", "d"], ["y"], name="add"),
+    ]
+    graph = helper.make_graph(
+        nodes,
+        "dropout_training_initializer_seedless",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 1000])],
+        [helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 1000])],
+        initializer=[
+            numpy_helper.from_array(np.ones((1, 1000), dtype=np.float32), "p"),
+            numpy_helper.from_array(np.array(0.5, dtype=np.float32), "ratio"),
+            numpy_helper.from_array(np.array(True), "training_mode"),
+        ],
+    )
+    model = helper.make_model(
+        graph,
+        producer_name="dropout-training-regression",
+        opset_imports=[helper.make_operatorsetid("", 13)],
+    )
+    model.ir_version = 9
+    checker.check_model(model)
+    onnx.save(model, path)
+
+
 make_two_seedless_dropouts_model("models/dropout_training_two_seedless.onnx")
+make_seedless_dropout_on_initializer_model("models/dropout_training_initializer_seedless.onnx")
