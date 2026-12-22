@@ -879,7 +879,7 @@ generate_matmul_integer("matmulinteger_a_zp_per_row_nd", (2, 3, 5, 17), np.uint8
 def generate_quantizelinear_precision_fixture(name, opset, input_values, scale_kind,
                                                scale_dtype, zero_point, precision=None,
                                                scale_input=None, computed_abs=False,
-                                               scale_value=1.0):
+                                               scale_value=1.0, scale_input_dtype=np.float32):
     from onnx import helper, numpy_helper, TensorProto
 
     x = np.asarray(input_values)
@@ -891,9 +891,15 @@ def generate_quantizelinear_precision_fixture(name, opset, input_values, scale_k
 
     if computed_abs:
         inputs["scale_input"] = np.asarray(scale_input, dtype=np.float32)
-        input_infos.append(helper.make_tensor_value_info("scale_input", TensorProto.FLOAT,
-                                                         list(inputs["scale_input"].shape)))
-        nodes.append(helper.make_node("Abs", ["scale_input"], ["scale"]))
+        input_infos.append(helper.make_tensor_value_info(
+            "scale_input", TensorProto.FLOAT, list(inputs["scale_input"].shape)))
+        if scale_input_dtype == np.float16:
+            nodes.append(helper.make_node("Cast", ["scale_input"], ["scale_fp16"],
+                                          to=TensorProto.FLOAT16))
+            abs_input = "scale_fp16"
+        else:
+            abs_input = "scale_input"
+        nodes.append(helper.make_node("Abs", [abs_input], ["scale"]))
         outputs = [helper.make_tensor_value_info("y", TensorProto.INT8, list(x.shape))]
     else:
         if scale_kind == "initializer":
@@ -952,3 +958,10 @@ _computed_output = generate_quantizelinear_precision_fixture(
     "quantizelinear_opset23_computed_fp32_scale_abs", 23, _computed_x, "computed_abs", np.float32, [1],
     scale_input=np.asarray([-1.0], dtype=np.float32), computed_abs=True)
 assert np.array_equal(_computed_output, np.asarray([2, 0, 3, 3], dtype=np.int8)), _computed_output
+
+# Cast converts the FLOAT input to FLOAT16 before Abs; scale remains unannotated.
+_computed_fp16_output = generate_quantizelinear_precision_fixture(
+    "quantizelinear_opset23_computed_fp16_scale_abs", 23, _computed_x, "computed_abs", np.float32, [1],
+    scale_input=np.asarray([-1.0], dtype=np.float32), computed_abs=True,
+    scale_input_dtype=np.float16)
+assert np.array_equal(_computed_fp16_output, np.asarray([1, 1, 3, 3], dtype=np.int8)), _computed_fp16_output
