@@ -1,0 +1,53 @@
+B:µ
+4
+a
+in_sca_q"QuantizeLinear*
+output_dtype 
+$
+a_q
+in_sca_dq"DequantizeLinear
+4
+b
+in_scb_q"QuantizeLinear*
+output_dtype 
+$
+b_q
+in_scb_dq"DequantizeLinear
+
+a_dq
+b_dqs_out"Add
+9
+s_out
+y_scmid_q"QuantizeLinear*
+output_dtype 
+'
+mid_q
+y_scmid_dq"DequantizeLinear
+
+mid_dqr_out"Relu
+7
+r_out
+y_scy_q"QuantizeLinear*
+output_dtype 
+ 
+y_q
+y_scy"DequantizeLinearqdq_sym_add_relu_s8*Bin_scJÍÌL=*By_scJ
+×£=Z
+a
+
+
+
+
+Z
+b
+
+
+
+
+b
+y
+
+
+
+
+
