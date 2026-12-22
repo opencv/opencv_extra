@@ -874,3 +874,81 @@ generate_matmul_integer("matmulinteger_a_zp_per_row", (11, 23), np.int8,
 generate_matmul_integer("matmulinteger_a_zp_per_row_nd", (2, 3, 5, 17), np.uint8,
                         random_int((3, 17, 7), 0, 255, np.uint8),
                         a_zp=random_int((2, 1, 5, 1), 100, 160, np.uint8), b_zp=np.uint8(130))
+
+# Small opset 21/23 QDQ fixtures for importer precision and scale type inference.
+def generate_quantizelinear_precision_fixture(name, opset, input_values, scale_kind,
+                                               scale_dtype, zero_point, precision=None,
+                                               scale_input=None, computed_abs=False,
+                                               scale_value=1.0):
+    from onnx import helper, numpy_helper, TensorProto
+
+    x = np.asarray(input_values)
+    input_infos = [helper.make_tensor_value_info("x", TensorProto.FLOAT if x.dtype == np.float32
+                                                  else TensorProto.FLOAT16, list(x.shape))]
+    nodes = []
+    initializers = []
+    inputs = {"x": x}
+
+    if computed_abs:
+        inputs["scale_input"] = np.asarray(scale_input, dtype=np.float32)
+        input_infos.append(helper.make_tensor_value_info("scale_input", TensorProto.FLOAT,
+                                                         list(inputs["scale_input"].shape)))
+        nodes.append(helper.make_node("Abs", ["scale_input"], ["scale"]))
+        outputs = [helper.make_tensor_value_info("y", TensorProto.INT8, list(x.shape))]
+    else:
+        if scale_kind == "initializer":
+            initializers.append(numpy_helper.from_array(np.asarray([scale_value], dtype=scale_dtype), "scale"))
+        elif scale_kind == "constant_tensor":
+            tensor_type = TensorProto.FLOAT16 if scale_dtype == np.float16 else TensorProto.FLOAT
+            value = helper.make_tensor("scale_value", tensor_type, [1], [1.0])
+            nodes.append(helper.make_node("Constant", [], ["scale"], value=value))
+        elif scale_kind == "constant_float":
+            nodes.append(helper.make_node("Constant", [], ["scale"], value_float=1.0))
+        elif scale_kind == "constant_floats":
+            nodes.append(helper.make_node("Constant", [], ["scale"], value_floats=[1.0]))
+        else:
+            raise ValueError("unsupported scale fixture kind: " + scale_kind)
+        outputs = [helper.make_tensor_value_info("y", TensorProto.INT8, list(x.shape))]
+
+    zp_array = np.asarray(zero_point, dtype=np.int8)
+    initializers.append(numpy_helper.from_array(zp_array, "zp"))
+    q_attrs = {} if precision is None else {"precision": int(precision)}
+    nodes.append(helper.make_node("QuantizeLinear", ["x", "scale", "zp"], ["y"], **q_attrs))
+    graph = helper.make_graph(nodes, name, input_infos, outputs, initializers)
+    model = helper.make_model(graph, producer_name="github.com/opencv/opencv_extra",
+                              opset_imports=[helper.make_opsetid("", opset)], ir_version=10)
+    onnx.checker.check_model(model)
+
+    model_path = os.path.join("models", name + ".onnx")
+    onnx.save(model, model_path)
+    session = rt.InferenceSession(model_path, providers=["CPUExecutionProvider"])
+    output = session.run(["y"], inputs)[0]
+    for input_index, (input_name, value) in enumerate(inputs.items()):
+        suffix = "" if len(inputs) == 1 else "_%d" % input_index
+        np.save(os.path.join("data", "input_" + name + suffix), np.ascontiguousarray(value))
+    np.save(os.path.join("data", "output_" + name), np.ascontiguousarray(output))
+    print(name, "inputs", {k: v.shape for k, v in inputs.items()}, "output", output.tolist())
+    return output
+
+
+_q_input = np.asarray([0.5000000596046448], dtype=np.float32)
+_q_legacy_input = np.asarray([1.4999999], dtype=np.float32)
+generate_quantizelinear_precision_fixture("quantizelinear_opset23_default_fp16_scale_precision", 23,
+                                           _q_input, "initializer", np.float16, [1])
+generate_quantizelinear_precision_fixture("quantizelinear_opset23_explicit_zero_fp16_scale_precision", 23,
+                                           _q_input, "initializer", np.float16, [1], precision=0)
+generate_quantizelinear_precision_fixture("quantizelinear_opset23_default_fp16_scale_from_constant", 23,
+                                           _q_input, "constant_tensor", np.float16, [1])
+generate_quantizelinear_precision_fixture("quantizelinear_opset23_fp32_scale_value_float_constant", 23,
+                                           _q_input, "constant_float", np.float32, 1)
+generate_quantizelinear_precision_fixture("quantizelinear_opset23_fp32_scale_value_floats_constant", 23,
+                                           _q_input, "constant_floats", np.float32, [1])
+generate_quantizelinear_precision_fixture("quantizelinear_opset21_default_precision_legacy_fp32", 21,
+                                           _q_legacy_input, "initializer", np.float32, [0], scale_value=1.0)
+
+# Abs computes the FLOAT scale at runtime; scale is an unannotated intermediate.
+_computed_x = np.asarray([0.5000000596046448, -0.5000000596046448, 1.5, 2.5], dtype=np.float32)
+_computed_output = generate_quantizelinear_precision_fixture(
+    "quantizelinear_opset23_computed_fp32_scale_abs", 23, _computed_x, "computed_abs", np.float32, [1],
+    scale_input=np.asarray([-1.0], dtype=np.float32), computed_abs=True)
+assert np.array_equal(_computed_output, np.asarray([2, 0, 3, 3], dtype=np.int8)), _computed_output
