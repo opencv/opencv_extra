@@ -5407,3 +5407,119 @@ def generate_const_input_block_layout_models():
          [], np.sqrt((windows ** 2).sum(axis=-1)))
 
 generate_const_input_block_layout_models()
+
+import math
+
+def generate_fusion_input_check_models():
+    # The Hardswish, Gelu, Mish and LayerNormalization patterns use their input several times.
+    # The *_different_inputs models have two different tensors there, so they must not be fused.
+    # The references are computed in numpy.
+    rng = np.random.default_rng(0)
+
+    def save(name, x, nodes, constants, y, opset=18, extra_outputs={}):
+        graph = helper.make_graph(nodes, name,
+                                  [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))] +
+                                  [helper.make_tensor_value_info(k, TensorProto.FLOAT, shape) for k, shape in extra_outputs.items()],
+                                  initializer=[numpy_helper.from_array(np.array(v, dtype=t), k)
+                                               for k, (v, t) in constants.items()])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+        model.ir_version = 8
+        onnx.checker.check_model(model)
+        onnx.save(model, "models/" + name + ".onnx")
+        np.save("data/input_%s.npy" % name, x)
+        np.save("data/output_%s.npy" % name, y.astype(np.float32))
+        print("wrote", name)
+
+    f32, i64 = np.float32, np.int64
+    node = helper.make_node
+
+    # The gate of a squeeze-and-excitation block: x * HardSigmoid(mean(x)).
+    x = rng.normal(size=(1, 4, 3, 5)).astype(f32)
+    gate = np.clip(x.mean(axis=(2, 3), keepdims=True) / 6 + 0.5, 0, 1)
+    save("hardswish_different_inputs", x,
+         [node("ReduceMean", ["x", "axes"], ["mean"], keepdims=1),
+          node("HardSigmoid", ["mean"], ["gate"], alpha=1.0 / 6, beta=0.5),
+          node("Mul", ["gate", "x"], ["y"])],
+         {"axes": ([2, 3], i64)}, x * gate)
+
+    # In the models below a and b are two outputs of one Split node: b * gate(a).
+    split = node("Split", ["x"], ["a", "b"], axis=1, num_outputs=2)
+    a, b = np.split(x.astype(np.float64), 2, axis=1)
+
+    save("gelu_different_inputs", x,
+         [split,
+          node("Div", ["a", "sqrt2"], ["div"]),
+          node("Erf", ["div"], ["erf"]),
+          node("Add", ["erf", "one"], ["add"]),
+          node("Mul", ["b", "add"], ["mul"]),
+          node("Mul", ["mul", "half"], ["y"])],
+         {"sqrt2": (np.sqrt(2), f32), "one": (1, f32), "half": (0.5, f32)},
+         b * (1 + np.vectorize(math.erf)(a / np.sqrt(2))) * 0.5)
+
+    save("gelu_approximation_different_inputs", x,
+         [split,
+          node("Mul", ["a", "a"], ["a2"]),
+          node("Mul", ["a", "a2"], ["a3"]),
+          node("Mul", ["c", "a3"], ["ca3"]),
+          node("Add", ["a", "ca3"], ["sum"]),
+          node("Mul", ["sqrt_2_pi", "sum"], ["scaled"]),
+          node("Tanh", ["scaled"], ["tanh"]),
+          node("Add", ["one", "tanh"], ["add"]),
+          node("Mul", ["b", "add"], ["mul"]),
+          node("Mul", ["half", "mul"], ["y"])],
+         {"c": (0.044715, f32), "sqrt_2_pi": (np.sqrt(2 / np.pi), f32), "one": (1, f32), "half": (0.5, f32)},
+         0.5 * b * (1 + np.tanh(np.sqrt(2 / np.pi) * (a + 0.044715 * a ** 3))))
+
+    save("mish_different_inputs", x,
+         [split,
+          node("Softplus", ["a"], ["softplus"]),
+          node("Tanh", ["softplus"], ["tanh"]),
+          node("Mul", ["tanh", "b"], ["y"])],
+         {}, b * np.tanh(np.log1p(np.exp(a))))
+
+    # x - mean(x) is computed twice, as older PyTorch versions exported it. This must be fused.
+    x = rng.normal(size=(2, 3, 8)).astype(f32)
+    scale, bias = rng.normal(size=(2, 8)).astype(f32)
+    centered = x - x.mean(axis=-1, keepdims=True, dtype=np.float64)
+    save("layer_norm_duplicated_sub", x,
+         [node("ReduceMean", ["x"], ["mean"], axes=[-1], keepdims=1),
+          node("Sub", ["x", "mean"], ["sub"]),
+          node("Sub", ["x", "mean"], ["sub_copy"]),
+          node("Pow", ["sub", "two"], ["pow"]),
+          node("ReduceMean", ["pow"], ["var"], axes=[-1], keepdims=1),
+          node("Add", ["var", "eps"], ["var_eps"]),
+          node("Sqrt", ["var_eps"], ["std"]),
+          node("Div", ["sub_copy", "std"], ["div"]),
+          node("Mul", ["div", "scale"], ["mul"]),
+          node("Add", ["mul", "bias"], ["y"])],
+         {"two": (2, f32), "eps": (1e-5, f32), "scale": (scale, f32), "bias": (bias, f32)},
+         centered / np.sqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5) * scale + bias, opset=17)
+
+    # Softplus is fused, but its nodes are used by other parts of the model as well.
+    x = rng.normal(size=(1, 4, 3, 5)).astype(f32)
+    softplus = np.log(np.exp(x.astype(np.float64)) + 1)
+
+    def softplus_nodes(output):
+        return [node("Constant", [], ["one"], value=numpy_helper.from_array(np.array(1, f32), "one_value")),
+                node("Exp", ["x"], ["exp"]),
+                node("Add", ["exp", "one"], ["add"]),
+                node("Log", ["add"], [output])]
+
+    def branch(nodes, output):
+        return helper.make_graph(nodes, output + "_branch", [],
+                                 [helper.make_tensor_value_info(output, TensorProto.FLOAT, None)])
+
+    # If branches read "one" of the main graph without listing it as an input of the If node.
+    save("softplus_constant_in_if_branch", x,
+         softplus_nodes("softplus") +
+         [node("ReduceMax", ["x"], ["max"], keepdims=0),
+          node("Greater", ["max", "low"], ["cond"]),
+          node("If", ["cond"], ["y"],
+               then_branch=branch([node("Add", ["softplus", "one"], ["plus"])], "plus"),
+               else_branch=branch([node("Sub", ["softplus", "one"], ["minus"])], "minus"))],
+         {"low": (-1e9, f32)}, softplus + 1)
+
+    save("softplus_nodes_are_outputs", x, softplus_nodes("y"), {}, softplus, extra_outputs={"exp": x.shape, "one": []})
+
+generate_fusion_input_check_models()
