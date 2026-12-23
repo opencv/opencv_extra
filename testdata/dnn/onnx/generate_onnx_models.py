@@ -5478,6 +5478,27 @@ def generate_fusion_input_check_models():
           node("Mul", ["tanh", "b"], ["y"])],
          {}, b * np.tanh(np.log1p(np.exp(a))))
 
+    # The two ConstantOfShape nodes have the same input but different values: 1 and 4.
+    def constant(name, value):
+        return node("Constant", [], [name], value=numpy_helper.from_array(np.array(value, i64), name + "_value"))
+
+    def constant_of_shape(name, value):
+        return node("ConstantOfShape", ["rank"], [name], value=numpy_helper.from_array(np.array([value], i64), name + "_value"))
+
+    x1 = np.full((1, 1, 1), 1.5, dtype=f32)
+    save("expand_different_constants_of_shape", x1,
+         [constant("rank", [3]),
+          constant_of_shape("ones", 1),
+          constant_of_shape("fours", 4),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          constant("shape", [2, -1, -4]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, 9, 3]),
+          node("Where", ["equal", "fours", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["y"])],
+         {}, np.broadcast_to(x1, (2, 4, 3)))
+
     # x - mean(x) is computed twice, as older PyTorch versions exported it. This must be fused.
     x = rng.normal(size=(2, 3, 8)).astype(f32)
     scale, bias = rng.normal(size=(2, 8)).astype(f32)
@@ -5519,6 +5540,38 @@ def generate_fusion_input_check_models():
                then_branch=branch([node("Add", ["softplus", "one"], ["plus"])], "plus"),
                else_branch=branch([node("Sub", ["softplus", "one"], ["minus"])], "minus"))],
          {"low": (-1e9, f32)}, softplus + 1)
+
+    def info(name, elem_type, shape):
+        return helper.make_tensor_value_info(name, elem_type, shape)
+
+    # The If inside of the Loop body reads "add" and "exp" of the main graph.
+    loop_body = helper.make_graph(
+        [node("Less", ["i", "count"], ["cond_out"]),
+         node("Equal", ["i", "zero"], ["is_first"]),
+         node("If", ["is_first"], ["v_out"],
+              then_branch=branch([node("Add", ["v", "add"], ["v_add"])], "v_add"),
+              else_branch=branch([node("Sub", ["v", "exp"], ["v_exp"])], "v_exp"))],
+        "loop_body",
+        [info("i", TensorProto.INT64, []), info("cond_in", TensorProto.BOOL, []), info("v", TensorProto.FLOAT, x.shape)],
+        [info("cond_out", TensorProto.BOOL, []), info("v_out", TensorProto.FLOAT, x.shape)])
+    exp_x = np.exp(x.astype(np.float64))
+    save("softplus_nodes_in_loop", x,
+         softplus_nodes("softplus") +
+         [node("Loop", ["count", "true", "softplus"], ["loop"], body=loop_body),
+          node("Add", ["loop", "x"], ["y"])],
+         {"count": (3, i64), "zero": (0, i64), "true": (True, np.bool_)}, softplus + (exp_x + 1) - 2 * exp_x + x)
+
+    scan_body = helper.make_graph(
+        [node("Mul", ["exp", "row"], ["scaled"]),
+         node("Add", ["state", "scaled"], ["state_out"])],
+        "scan_body",
+        [info("state", TensorProto.FLOAT, x.shape), info("row", TensorProto.FLOAT, [1])],
+        [info("state_out", TensorProto.FLOAT, x.shape)])
+    save("softplus_nodes_in_scan", x,
+         softplus_nodes("softplus") +
+         [node("Scan", ["softplus", "rows"], ["scan"], body=scan_body, num_scan_inputs=1),
+          node("Add", ["scan", "x"], ["y"])],
+         {"rows": ([[1], [2], [3]], f32)}, softplus + 6 * exp_x + x)
 
     save("softplus_nodes_are_outputs", x, softplus_nodes("y"), {}, softplus, extra_outputs={"exp": x.shape, "one": []})
 
