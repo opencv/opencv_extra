@@ -5575,4 +5575,86 @@ def generate_fusion_input_check_models():
 
     save("softplus_nodes_are_outputs", x, softplus_nodes("y"), {}, softplus, extra_outputs={"exp": x.shape, "one": []})
 
+    # Gelu patterns with other values in place of the constants, so they must not be fused.
+    erf = np.vectorize(math.erf)
+    x = rng.normal(size=(2, 3)).astype(f32)
+    a = x.astype(np.float64) + 2
+    vector = [1, 2, 3]
+
+    def gelu_nodes(add_inputs):
+        return [node("Add", ["x", "two"], ["a"]),
+                node("Div", ["a", "sqrt2"], ["div"]),
+                node("Erf", ["div"], ["erf"]),
+                node("Add", add_inputs, ["add"]),
+                node("Mul", ["add", "a"], ["mul"]),
+                node("Mul", ["mul", "half"], ["y"])]
+
+    gelu_constants = {"two": (2, f32), "sqrt2": (np.sqrt(2), f32), "half": (0.5, f32)}
+    save("gelu_vector_constant", x, gelu_nodes(["erf", "vector"]), {**gelu_constants, "vector": (vector, f32)},
+         0.5 * a * (erf(a / np.sqrt(2)) + vector))
+    save("gelu_no_constant", x, gelu_nodes(["erf", "x"]), gelu_constants,
+         0.5 * a * (erf(a / np.sqrt(2)) + x))
+    # This one is Gelu, but the constant is the first input of Add.
+    save("gelu_constant_first", x, gelu_nodes(["one", "erf"]), {**gelu_constants, "one": (1, f32)},
+         0.5 * a * (1 + erf(a / np.sqrt(2))))
+
+    # FP16 constants are rounded, but this is still Gelu.
+    f16 = np.float16
+    save("gelu_fp16", x,
+         [node("Cast", ["x"], ["x16"], to=TensorProto.FLOAT16),
+          node("Div", ["x16", "sqrt2"], ["div"]),
+          node("Erf", ["div"], ["erf"]),
+          node("Add", ["erf", "one"], ["add"]),
+          node("Mul", ["x16", "add"], ["mul"]),
+          node("Mul", ["mul", "half"], ["y16"]),
+          node("Cast", ["y16"], ["y"], to=TensorProto.FLOAT)],
+         {"sqrt2": (np.sqrt(2), f16), "one": (1, f16), "half": (0.5, f16)},
+         0.5 * x * (1 + erf(x.astype(np.float64) / np.sqrt(2))))
+
+    def save_gelu_approximation(name, c, add):
+        save(name, x,
+             [node("Mul", ["x", "x"], ["x2"]),
+              node("Mul", ["x", "x2"], ["x3"]),
+              node("Mul", ["c", "x3"], ["cx3"]),
+              node("Add", ["x", "cx3"], ["sum"]),
+              node("Mul", ["sqrt_2_pi", "sum"], ["scaled"]),
+              node("Tanh", ["scaled"], ["tanh"]),
+              node("Add", ["to_add", "tanh"], ["add"]),
+              node("Mul", ["x", "add"], ["mul"]),
+              node("Mul", ["half", "mul"], ["y"])],
+             {"c": (c, f32), "sqrt_2_pi": (np.sqrt(2 / np.pi), f32), "to_add": (add, f32), "half": (0.5, f32)},
+             0.5 * x * (add + np.tanh(np.sqrt(2 / np.pi) * (x + c * x.astype(np.float64) ** 3))))
+
+    save_gelu_approximation("gelu_approximation_vector_constant", 0.044715, vector)
+    save_gelu_approximation("gelu_approximation_smaller_constant", 0.02, 1)
+
+    # The shape of Expand is folded, but the result of Equal is used by another node as well.
+    x = rng.normal(size=(1, 1, 3)).astype(f32)
+    save("expand_shared_equal", x,
+         [constant("rank", [3]),
+          constant_of_shape("ones", 1),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          constant("shape", [2, -1, -1]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, -1, -1]),
+          node("Where", ["equal", "ones", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["expand"]),
+          node("Cast", ["equal"], ["mask"], to=TensorProto.FLOAT),
+          node("Add", ["expand", "mask"], ["y"])],
+         {}, np.broadcast_to(x, (2, 1, 3)) + np.array([0, 1, 1]))
+
+    # PyTorch exports x.expand(2, -1, -1) like this if constants are not folded: "rank" is not a constant.
+    save("expand_computed_rank", x,
+         [constant("shape", [2, -1, -1]),
+          node("Shape", ["shape"], ["rank"]),
+          constant_of_shape("ones", 1),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, -1, -1]),
+          node("Where", ["equal", "ones", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["y"])],
+         {}, np.tile(x, (2, 1, 1)))
+
 generate_fusion_input_check_models()
