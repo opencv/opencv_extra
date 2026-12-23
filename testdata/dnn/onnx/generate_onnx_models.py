@@ -5407,3 +5407,254 @@ def generate_const_input_block_layout_models():
          [], np.sqrt((windows ** 2).sum(axis=-1)))
 
 generate_const_input_block_layout_models()
+
+import math
+
+def generate_fusion_input_check_models():
+    # The Hardswish, Gelu, Mish and LayerNormalization patterns use their input several times.
+    # The *_different_inputs models have two different tensors there, so they must not be fused.
+    # The references are computed in numpy.
+    rng = np.random.default_rng(0)
+
+    def save(name, x, nodes, constants, y, opset=18, extra_outputs={}):
+        graph = helper.make_graph(nodes, name,
+                                  [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))] +
+                                  [helper.make_tensor_value_info(k, TensorProto.FLOAT, shape) for k, shape in extra_outputs.items()],
+                                  initializer=[numpy_helper.from_array(np.array(v, dtype=t), k)
+                                               for k, (v, t) in constants.items()])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", opset)])
+        model.ir_version = 8
+        onnx.checker.check_model(model)
+        onnx.save(model, "models/" + name + ".onnx")
+        np.save("data/input_%s.npy" % name, x)
+        np.save("data/output_%s.npy" % name, y.astype(np.float32))
+        print("wrote", name)
+
+    f32, i64 = np.float32, np.int64
+    node = helper.make_node
+
+    # The gate of a squeeze-and-excitation block: x * HardSigmoid(mean(x)).
+    x = rng.normal(size=(1, 4, 3, 5)).astype(f32)
+    gate = np.clip(x.mean(axis=(2, 3), keepdims=True) / 6 + 0.5, 0, 1)
+    save("hardswish_different_inputs", x,
+         [node("ReduceMean", ["x", "axes"], ["mean"], keepdims=1),
+          node("HardSigmoid", ["mean"], ["gate"], alpha=1.0 / 6, beta=0.5),
+          node("Mul", ["gate", "x"], ["y"])],
+         {"axes": ([2, 3], i64)}, x * gate)
+
+    # In the models below a and b are two outputs of one Split node: b * gate(a).
+    split = node("Split", ["x"], ["a", "b"], axis=1, num_outputs=2)
+    a, b = np.split(x.astype(np.float64), 2, axis=1)
+
+    save("gelu_different_inputs", x,
+         [split,
+          node("Div", ["a", "sqrt2"], ["div"]),
+          node("Erf", ["div"], ["erf"]),
+          node("Add", ["erf", "one"], ["add"]),
+          node("Mul", ["b", "add"], ["mul"]),
+          node("Mul", ["mul", "half"], ["y"])],
+         {"sqrt2": (np.sqrt(2), f32), "one": (1, f32), "half": (0.5, f32)},
+         b * (1 + np.vectorize(math.erf)(a / np.sqrt(2))) * 0.5)
+
+    save("gelu_approximation_different_inputs", x,
+         [split,
+          node("Mul", ["a", "a"], ["a2"]),
+          node("Mul", ["a", "a2"], ["a3"]),
+          node("Mul", ["c", "a3"], ["ca3"]),
+          node("Add", ["a", "ca3"], ["sum"]),
+          node("Mul", ["sqrt_2_pi", "sum"], ["scaled"]),
+          node("Tanh", ["scaled"], ["tanh"]),
+          node("Add", ["one", "tanh"], ["add"]),
+          node("Mul", ["b", "add"], ["mul"]),
+          node("Mul", ["half", "mul"], ["y"])],
+         {"c": (0.044715, f32), "sqrt_2_pi": (np.sqrt(2 / np.pi), f32), "one": (1, f32), "half": (0.5, f32)},
+         0.5 * b * (1 + np.tanh(np.sqrt(2 / np.pi) * (a + 0.044715 * a ** 3))))
+
+    save("mish_different_inputs", x,
+         [split,
+          node("Softplus", ["a"], ["softplus"]),
+          node("Tanh", ["softplus"], ["tanh"]),
+          node("Mul", ["tanh", "b"], ["y"])],
+         {}, b * np.tanh(np.log1p(np.exp(a))))
+
+    # The two ConstantOfShape nodes have the same input but different values: 1 and 4.
+    def constant(name, value):
+        return node("Constant", [], [name], value=numpy_helper.from_array(np.array(value, i64), name + "_value"))
+
+    def constant_of_shape(name, value):
+        return node("ConstantOfShape", ["rank"], [name], value=numpy_helper.from_array(np.array([value], i64), name + "_value"))
+
+    x1 = np.full((1, 1, 1), 1.5, dtype=f32)
+    save("expand_different_constants_of_shape", x1,
+         [constant("rank", [3]),
+          constant_of_shape("ones", 1),
+          constant_of_shape("fours", 4),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          constant("shape", [2, -1, -4]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, 9, 3]),
+          node("Where", ["equal", "fours", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["y"])],
+         {}, np.broadcast_to(x1, (2, 4, 3)))
+
+    # x - mean(x) is computed twice, as older PyTorch versions exported it. This must be fused.
+    x = rng.normal(size=(2, 3, 8)).astype(f32)
+    scale, bias = rng.normal(size=(2, 8)).astype(f32)
+    centered = x - x.mean(axis=-1, keepdims=True, dtype=np.float64)
+    save("layer_norm_duplicated_sub", x,
+         [node("ReduceMean", ["x"], ["mean"], axes=[-1], keepdims=1),
+          node("Sub", ["x", "mean"], ["sub"]),
+          node("Sub", ["x", "mean"], ["sub_copy"]),
+          node("Pow", ["sub", "two"], ["pow"]),
+          node("ReduceMean", ["pow"], ["var"], axes=[-1], keepdims=1),
+          node("Add", ["var", "eps"], ["var_eps"]),
+          node("Sqrt", ["var_eps"], ["std"]),
+          node("Div", ["sub_copy", "std"], ["div"]),
+          node("Mul", ["div", "scale"], ["mul"]),
+          node("Add", ["mul", "bias"], ["y"])],
+         {"two": (2, f32), "eps": (1e-5, f32), "scale": (scale, f32), "bias": (bias, f32)},
+         centered / np.sqrt((centered ** 2).mean(axis=-1, keepdims=True) + 1e-5) * scale + bias, opset=17)
+
+    # Softplus is fused, but its nodes are used by other parts of the model as well.
+    x = rng.normal(size=(1, 4, 3, 5)).astype(f32)
+    softplus = np.log(np.exp(x.astype(np.float64)) + 1)
+
+    def softplus_nodes(output):
+        return [node("Constant", [], ["one"], value=numpy_helper.from_array(np.array(1, f32), "one_value")),
+                node("Exp", ["x"], ["exp"]),
+                node("Add", ["exp", "one"], ["add"]),
+                node("Log", ["add"], [output])]
+
+    def branch(nodes, output):
+        return helper.make_graph(nodes, output + "_branch", [],
+                                 [helper.make_tensor_value_info(output, TensorProto.FLOAT, None)])
+
+    # If branches read "one" of the main graph without listing it as an input of the If node.
+    save("softplus_constant_in_if_branch", x,
+         softplus_nodes("softplus") +
+         [node("ReduceMax", ["x"], ["max"], keepdims=0),
+          node("Greater", ["max", "low"], ["cond"]),
+          node("If", ["cond"], ["y"],
+               then_branch=branch([node("Add", ["softplus", "one"], ["plus"])], "plus"),
+               else_branch=branch([node("Sub", ["softplus", "one"], ["minus"])], "minus"))],
+         {"low": (-1e9, f32)}, softplus + 1)
+
+    def info(name, elem_type, shape):
+        return helper.make_tensor_value_info(name, elem_type, shape)
+
+    # The If inside of the Loop body reads "add" and "exp" of the main graph.
+    loop_body = helper.make_graph(
+        [node("Less", ["i", "count"], ["cond_out"]),
+         node("Equal", ["i", "zero"], ["is_first"]),
+         node("If", ["is_first"], ["v_out"],
+              then_branch=branch([node("Add", ["v", "add"], ["v_add"])], "v_add"),
+              else_branch=branch([node("Sub", ["v", "exp"], ["v_exp"])], "v_exp"))],
+        "loop_body",
+        [info("i", TensorProto.INT64, []), info("cond_in", TensorProto.BOOL, []), info("v", TensorProto.FLOAT, x.shape)],
+        [info("cond_out", TensorProto.BOOL, []), info("v_out", TensorProto.FLOAT, x.shape)])
+    exp_x = np.exp(x.astype(np.float64))
+    save("softplus_nodes_in_loop", x,
+         softplus_nodes("softplus") +
+         [node("Loop", ["count", "true", "softplus"], ["loop"], body=loop_body),
+          node("Add", ["loop", "x"], ["y"])],
+         {"count": (3, i64), "zero": (0, i64), "true": (True, np.bool_)}, softplus + (exp_x + 1) - 2 * exp_x + x)
+
+    scan_body = helper.make_graph(
+        [node("Mul", ["exp", "row"], ["scaled"]),
+         node("Add", ["state", "scaled"], ["state_out"])],
+        "scan_body",
+        [info("state", TensorProto.FLOAT, x.shape), info("row", TensorProto.FLOAT, [1])],
+        [info("state_out", TensorProto.FLOAT, x.shape)])
+    save("softplus_nodes_in_scan", x,
+         softplus_nodes("softplus") +
+         [node("Scan", ["softplus", "rows"], ["scan"], body=scan_body, num_scan_inputs=1),
+          node("Add", ["scan", "x"], ["y"])],
+         {"rows": ([[1], [2], [3]], f32)}, softplus + 6 * exp_x + x)
+
+    save("softplus_nodes_are_outputs", x, softplus_nodes("y"), {}, softplus, extra_outputs={"exp": x.shape, "one": []})
+
+    # Gelu patterns with other values in place of the constants, so they must not be fused.
+    erf = np.vectorize(math.erf)
+    x = rng.normal(size=(2, 3)).astype(f32)
+    a = x.astype(np.float64) + 2
+    vector = [1, 2, 3]
+
+    def gelu_nodes(add_inputs):
+        return [node("Add", ["x", "two"], ["a"]),
+                node("Div", ["a", "sqrt2"], ["div"]),
+                node("Erf", ["div"], ["erf"]),
+                node("Add", add_inputs, ["add"]),
+                node("Mul", ["add", "a"], ["mul"]),
+                node("Mul", ["mul", "half"], ["y"])]
+
+    gelu_constants = {"two": (2, f32), "sqrt2": (np.sqrt(2), f32), "half": (0.5, f32)}
+    save("gelu_vector_constant", x, gelu_nodes(["erf", "vector"]), {**gelu_constants, "vector": (vector, f32)},
+         0.5 * a * (erf(a / np.sqrt(2)) + vector))
+    save("gelu_no_constant", x, gelu_nodes(["erf", "x"]), gelu_constants,
+         0.5 * a * (erf(a / np.sqrt(2)) + x))
+    # This one is Gelu, but the constant is the first input of Add.
+    save("gelu_constant_first", x, gelu_nodes(["one", "erf"]), {**gelu_constants, "one": (1, f32)},
+         0.5 * a * (1 + erf(a / np.sqrt(2))))
+
+    # FP16 constants are rounded, but this is still Gelu.
+    f16 = np.float16
+    save("gelu_fp16", x,
+         [node("Cast", ["x"], ["x16"], to=TensorProto.FLOAT16),
+          node("Div", ["x16", "sqrt2"], ["div"]),
+          node("Erf", ["div"], ["erf"]),
+          node("Add", ["erf", "one"], ["add"]),
+          node("Mul", ["x16", "add"], ["mul"]),
+          node("Mul", ["mul", "half"], ["y16"]),
+          node("Cast", ["y16"], ["y"], to=TensorProto.FLOAT)],
+         {"sqrt2": (np.sqrt(2), f16), "one": (1, f16), "half": (0.5, f16)},
+         0.5 * x * (1 + erf(x.astype(np.float64) / np.sqrt(2))))
+
+    def save_gelu_approximation(name, c, add):
+        save(name, x,
+             [node("Mul", ["x", "x"], ["x2"]),
+              node("Mul", ["x", "x2"], ["x3"]),
+              node("Mul", ["c", "x3"], ["cx3"]),
+              node("Add", ["x", "cx3"], ["sum"]),
+              node("Mul", ["sqrt_2_pi", "sum"], ["scaled"]),
+              node("Tanh", ["scaled"], ["tanh"]),
+              node("Add", ["to_add", "tanh"], ["add"]),
+              node("Mul", ["x", "add"], ["mul"]),
+              node("Mul", ["half", "mul"], ["y"])],
+             {"c": (c, f32), "sqrt_2_pi": (np.sqrt(2 / np.pi), f32), "to_add": (add, f32), "half": (0.5, f32)},
+             0.5 * x * (add + np.tanh(np.sqrt(2 / np.pi) * (x + c * x.astype(np.float64) ** 3))))
+
+    save_gelu_approximation("gelu_approximation_vector_constant", 0.044715, vector)
+    save_gelu_approximation("gelu_approximation_smaller_constant", 0.02, 1)
+
+    # The shape of Expand is folded, but the result of Equal is used by another node as well.
+    x = rng.normal(size=(1, 1, 3)).astype(f32)
+    save("expand_shared_equal", x,
+         [constant("rank", [3]),
+          constant_of_shape("ones", 1),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          constant("shape", [2, -1, -1]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, -1, -1]),
+          node("Where", ["equal", "ones", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["expand"]),
+          node("Cast", ["equal"], ["mask"], to=TensorProto.FLOAT),
+          node("Add", ["expand", "mask"], ["y"])],
+         {}, np.broadcast_to(x, (2, 1, 3)) + np.array([0, 1, 1]))
+
+    # PyTorch exports x.expand(2, -1, -1) like this if constants are not folded: "rank" is not a constant.
+    save("expand_computed_rank", x,
+         [constant("shape", [2, -1, -1]),
+          node("Shape", ["shape"], ["rank"]),
+          constant_of_shape("ones", 1),
+          constant("minus_one", -1),
+          node("Mul", ["ones", "minus_one"], ["mul"]),
+          node("Equal", ["shape", "mul"], ["equal"]),
+          constant("other", [2, -1, -1]),
+          node("Where", ["equal", "ones", "other"], ["where"]),
+          node("Expand", ["x", "where"], ["y"])],
+         {}, np.tile(x, (2, 1, 1)))
+
+generate_fusion_input_check_models()
