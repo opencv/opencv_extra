@@ -119,7 +119,7 @@
     <!-- ValidDisparityROI -->
     <roiX>68</roiX>
     <roiY>5</roiY>
-    <roiWidth>377</roiWidth>
+    <roiWidth>366</roiWidth>
     <roiHeight>365</roiHeight></case_cones_m16>
   <case_poster>
     <!-- RMS -->
@@ -179,7 +179,7 @@
     <!-- ValidDisparityROI -->
     <roiX>51</roiX>
     <roiY>4</roiY>
-    <roiWidth>380</roiWidth>
+    <roiWidth>368</roiWidth>
     <roiHeight>375</roiHeight></case_poster_m16>
   <case_sawtooth>
     <!-- RMS -->
@@ -259,7 +259,7 @@
     <!-- ValidDisparityROI -->
     <roiX>54</roiX>
     <roiY>7</roiY>
-    <roiWidth>389</roiWidth>
+    <roiWidth>380</roiWidth>
     <roiHeight>361</roiHeight></case_teddy_m16>
   <case_tsukuba>
     <!-- RMS -->
