@@ -6,6 +6,7 @@ import torch.nn.functional as F
 import numpy as np
 import os
 import onnx # version >= 1.12.0
+from onnx import helper, numpy_helper, TensorProto
 import onnxruntime as rt
 from onnxruntime.quantization import quantize_static, CalibrationDataReader, QuantType, QuantFormat
 
@@ -875,6 +876,186 @@ generate_matmul_integer("matmulinteger_a_zp_per_row_nd", (2, 3, 5, 17), np.uint8
                         random_int((3, 17, 7), 0, 255, np.uint8),
                         a_zp=random_int((2, 1, 5, 1), 100, 160, np.uint8), b_zp=np.uint8(130))
 
+
+def generate_quantizelinear_capture_if_fixture():
+    name = "quantizelinear_opset23_fp16_scale_initializer_capture_if"
+
+    x = np.asarray([0.5000000596046448], dtype=np.float32)
+
+    then_graph = helper.make_graph(
+        [helper.make_node("QuantizeLinear", ["x", "scale"], ["then_y"])],
+        "then_branch",
+        [],
+        [helper.make_tensor_value_info("then_y", TensorProto.UINT8, [1])]
+    )
+
+    else_value = helper.make_tensor("zero", TensorProto.UINT8, [1], [0])
+    else_graph = helper.make_graph(
+        [helper.make_node("Constant", [], ["else_y"], value=else_value)],
+        "else_branch",
+        [],
+        [helper.make_tensor_value_info("else_y", TensorProto.UINT8, [1])]
+    )
+
+    if_node = helper.make_node(
+        "If", ["cond"], ["y"],
+        then_branch=then_graph,
+        else_branch=else_graph
+    )
+
+    graph = helper.make_graph(
+        [if_node],
+        "main",
+        [helper.make_tensor_value_info("x", TensorProto.FLOAT, [1])],
+        [helper.make_tensor_value_info("y", TensorProto.UINT8, [1])],
+        [
+            helper.make_tensor("cond", TensorProto.BOOL, [], [1]),
+            helper.make_tensor("scale", TensorProto.FLOAT16, [1], [1.0])
+        ]
+    )
+
+    model = helper.make_model(
+        graph,
+        opset_imports=[helper.make_opsetid("", 23)],
+        ir_version=10
+    )
+
+    onnx.checker.check_model(model)
+
+    model_path = os.path.join("models", name + ".onnx")
+    onnx.save(model, model_path)
+
+    session = rt.InferenceSession(
+        model_path, providers=["CPUExecutionProvider"]
+    )
+    output = session.run(["y"], {"x": x})[0]
+
+    assert np.array_equal(output, np.asarray([0], dtype=np.uint8)), output
+
+    np.save(os.path.join("data", "input_" + name), x)
+    np.save(os.path.join("data", "output_" + name), output)
+
+    print(name, "input", x.tolist(), "output", output.tolist())
+
+
+
+
+def generate_quantized_conv_int8_qdq_fp16_input_scale():
+    name = "quantized_conv_int8_weights_qdq_fp16_input_scale"
+
+    weights = np.asarray([
+        [[[-66, 1, 53], [10, 11, 16], [-100, 10, 88]],
+         [[114, 75, 17], [59, -62, -105], [-109, 127, 81]],
+         [[-88, 50, 96], [127, 111, 98], [-29, -45, 104]]],
+        [[[71, -76, 114], [61, 69, -80], [36, -45, 99]],
+         [[-23, 49, 23], [54, -43, 62], [-89, 29, -86]],
+         [[-125, -102, 100], [69, 119, 102], [-113, -87, -21]]],
+        [[[-83, 88, -96], [-62, -123, -72], [104, 104, 91]],
+         [[98, 113, -33], [56, 113, 42], [127, 66, 79]],
+         [[-44, 61, 15], [-30, -72, -71], [-98, 85, 90]]],
+        [[[-14, -74, 98], [81, 9, -60], [117, 52, -96]],
+         [[122, 96, -46], [71, -72, -20], [108, 5, -90]],
+         [[-42, -34, -25], [12, 117, 7], [-78, 7, 61]]],
+        [[[63, -116, -23], [-94, -54, 46], [-90, 47, 108]],
+         [[8, -85, -46], [28, -97, 63], [-115, -122, -123]],
+         [[-26, 85, -120], [106, -51, 37], [6, -115, 105]]]
+    ], dtype=np.int8)
+
+    initializers = [
+        helper.make_tensor("input_zero_point", TensorProto.UINT8, [], [127]),
+        numpy_helper.from_array(np.asarray(0.0078125, dtype=np.float32), "input_scale"),
+        helper.make_tensor("3_zero_point", TensorProto.UINT8, [], [108]),
+        helper.make_tensor("3_scale", TensorProto.FLOAT, [], [0.00800966564565897]),
+        helper.make_tensor("weight_scale", TensorProto.FLOAT, [], [0.00151486461982131]),
+        helper.make_tensor("weight_zero_point", TensorProto.INT8, [], [0]),
+        numpy_helper.from_array(weights, "weight_quantized"),
+        numpy_helper.from_array(np.asarray([8723, 16102, 8184, -10693, 13520], dtype=np.int32),
+                                "bias_quantized"),
+        numpy_helper.from_array(np.asarray([1.1879988051077817e-05], dtype=np.float32),
+                                "bias_quantized_scale"),
+        numpy_helper.from_array(np.asarray([0], dtype=np.int32), "bias_quantized_zero_point"),
+        numpy_helper.from_array(np.asarray(0.0078125, dtype=np.float16),
+                                "input_quantize_scale_fp16")
+    ]
+
+    nodes = [
+        helper.make_node(
+            "DequantizeLinear",
+            ["bias_quantized", "bias_quantized_scale", "bias_quantized_zero_point"],
+            ["bias"], name="bias_DequantizeLinear"
+        ),
+        helper.make_node(
+            "QuantizeLinear",
+            ["input", "input_quantize_scale_fp16", "input_zero_point"],
+            ["input_QuantizeLinear"], name="input_QuantizeLinear"
+        ),
+        helper.make_node(
+            "DequantizeLinear",
+            ["weight_quantized", "weight_scale", "weight_zero_point"],
+            ["weight_DequantizeLinear"], name="weight_DequantizeLinear"
+        ),
+        helper.make_node(
+            "DequantizeLinear",
+            ["input_QuantizeLinear", "input_scale", "input_zero_point"],
+            ["input_DequantizeLinear"], name="input_DequantizeLinear"
+        ),
+        helper.make_node(
+            "Conv",
+            ["input_DequantizeLinear", "weight_DequantizeLinear", "bias"],
+            ["3_QuantizeLinearInput"], name="Conv_0",
+            dilations=[1, 1],
+            group=1,
+            kernel_shape=[3, 3],
+            pads=[1, 1, 1, 1],
+            strides=[2, 2]
+        ),
+        helper.make_node(
+            "QuantizeLinear",
+            ["3_QuantizeLinearInput", "3_scale", "3_zero_point"],
+            ["3_QuantizeLinear"], name="3_QuantizeLinear"
+        ),
+        helper.make_node(
+            "DequantizeLinear",
+            ["3_QuantizeLinear", "3_scale", "3_zero_point"],
+            ["3"], name="3_DequantizeLinear"
+        )
+    ]
+
+    graph = helper.make_graph(
+        nodes,
+        "torch_jit",
+        [helper.make_tensor_value_info("input", TensorProto.FLOAT, [1, 3, 10, 10])],
+        [helper.make_tensor_value_info("3", TensorProto.FLOAT, [1, 5, 5, 5])],
+        initializers
+    )
+
+    model = helper.make_model(
+        graph,
+        producer_name="onnx.quantize",
+        producer_version="0.1.0",
+        opset_imports=[
+            helper.make_opsetid("", 23),
+            helper.make_opsetid("com.microsoft.experimental", 1),
+            helper.make_opsetid("ai.onnx.ml", 3),
+            helper.make_opsetid("ai.onnx.training", 1),
+            helper.make_opsetid("com.microsoft", 1),
+            helper.make_opsetid("com.ms.internal.nhwc", 17),
+            helper.make_opsetid("ai.onnx.preview.training", 1),
+            helper.make_opsetid("com.microsoft.nchwc", 1),
+            helper.make_opsetid("org.pytorch.aten", 1)
+        ],
+        ir_version=7
+    )
+    model.opset_import[0].ClearField("domain")
+    model.metadata_props.add(key="onnx.infer", value="onnxruntime.quant")
+
+    onnx.checker.check_model(model)
+    model_path = os.path.join("models", name + ".onnx")
+    onnx.save(model, model_path)
+    print("Generated", name)
+
+
+
 # Small opset 21/23 QDQ fixtures for importer precision and scale type inference.
 def generate_quantizelinear_precision_fixture(name, opset, input_values, scale_kind,
                                                scale_dtype, zero_point, precision=None,
@@ -939,6 +1120,8 @@ def generate_quantizelinear_precision_fixture(name, opset, input_values, scale_k
 
 _q_input = np.asarray([0.5000000596046448], dtype=np.float32)
 _q_legacy_input = np.asarray([1.4999999], dtype=np.float32)
+generate_quantizelinear_capture_if_fixture()
+generate_quantized_conv_int8_qdq_fp16_input_scale()
 generate_quantizelinear_precision_fixture("quantizelinear_opset23_default_fp16_scale_precision", 23,
                                            _q_input, "initializer", np.float16, [1])
 generate_quantizelinear_precision_fixture("quantizelinear_opset23_explicit_zero_fp16_scale_precision", 23,
