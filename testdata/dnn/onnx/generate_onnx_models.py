@@ -5407,3 +5407,49 @@ def generate_const_input_block_layout_models():
          [], np.sqrt((windows ** 2).sum(axis=-1)))
 
 generate_const_input_block_layout_models()
+
+
+# Nearest Resize as in YOLO models, for the CUDA backend. References come from ONNX's reference evaluator.
+def generate_resize_nearest_models():
+    from onnx.reference import ReferenceEvaluator
+    rng = np.random.default_rng(0)
+
+    def save(name, nodes, initializers, x, out_shape):
+        graph = helper.make_graph(nodes, name,
+            [helper.make_tensor_value_info("input", TensorProto.FLOAT, x.shape)],
+            [helper.make_tensor_value_info("output", TensorProto.FLOAT, out_shape)], initializers)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)], ir_version=8)
+        onnx.checker.check_model(model)
+        y = ReferenceEvaluator(model).run(None, {"input": x})[0].astype(np.float32)
+        assert list(y.shape) == out_shape
+        onnx.save(model, os.path.join("models", name + ".onnx"))
+        np.save(os.path.join("data", "input_" + name + ".npy"), x)
+        np.save(os.path.join("data", "output_" + name + ".npy"), y)
+
+    def scales(h, w):
+        return [numpy_helper.from_array(np.array([1, 1, h, w], np.float32), "scales")]
+
+    def resize(inp, out, coord="asymmetric", nearest="floor"):
+        return helper.make_node("Resize", [inp, "", "scales"], [out], mode="nearest",
+                                coordinate_transformation_mode=coord, nearest_mode=nearest)
+
+    # Relu first, so that Resize gets an intermediate tensor as in a real network.
+    relu = helper.make_node("Relu", ["input"], ["x"])
+
+    # Factor 1.2: pixel 6 is read from 4 with the scale in double, from 5 with 1/scale in float.
+    x = rng.standard_normal((2, 6, 7, 7)).astype(np.float32)
+    save("resize_nearest_fractional_scales", [relu, resize("x", "output")], scales(1.2, 1.2), x, [2, 6, 8, 8])
+
+    # An integer tensor between two Casts.
+    x = rng.integers(-100, 100, (2, 6, 5, 7)).astype(np.float32)
+    save("resize_nearest_int64",
+         [helper.make_node("Cast", ["input"], ["i"], to=TensorProto.INT64), resize("i", "r"),
+          helper.make_node("Cast", ["r"], ["output"], to=TensorProto.FLOAT)], scales(2, 2), x, [2, 6, 10, 14])
+
+    # Modes that sample other pixels at a factor of 2.
+    for name, coord, nearest in (("resize_nearest_half_pixel", "half_pixel", "floor"),
+                                 ("resize_nearest_ceil", "asymmetric", "ceil")):
+        x = rng.standard_normal((1, 2, 5, 7)).astype(np.float32)
+        save(name, [relu, resize("x", "output", coord, nearest)], scales(2, 2), x, [1, 2, 10, 14])
+
+generate_resize_nearest_models()
