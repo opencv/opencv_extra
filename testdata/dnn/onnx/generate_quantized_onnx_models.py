@@ -997,6 +997,47 @@ def generate_matmul_integer_per_row_dequant(name, m, k, n):
     np.save(os.path.join("data", "output_" + name), y)
     print(name, "input", a.shape, "output", y.shape, "numpy reference only")
 
+def generate_matmul_integer_half_cast(name, half, m, k, n):
+    # MatMulInteger -> Cast(FLOAT16 or BFLOAT16) -> Mul -> Add with constants of that type, then a Cast to FLOAT.
+    # The first Cast rounds the int32 sum; with FP16 off OpenCV widens the constants and runs the Mul and Add in
+    # FP32, and so does the numpy reference, where onnxruntime would round each result to the half type again.
+    # The last Cast keeps that FP32 result as the output instead of narrowing it to the declared half type. The
+    # sums pass 2048 (256 for bfloat16), above which these types skip integers, and stay below the FLOAT16 maximum
+    from onnx import helper, numpy_helper, TensorProto
+    if half == TensorProto.FLOAT16:
+        to_half = lambda x: x.astype(np.float16).astype(np.float32)
+    else:
+        # as cv::bfloat does it: add half an ulp and truncate, so a tie rounds away from zero
+        to_half = lambda x: ((x.view(np.uint32) + np.uint32(0x8000)) & np.uint32(0xffff0000)).view(np.float32)
+    def const(x, const_name):
+        if half == TensorProto.FLOAT16:
+            return numpy_helper.from_array(x.astype(np.float16), const_name)
+        return helper.make_tensor(const_name, half, x.shape, (x.view(np.uint32) >> 16).astype(np.uint16).tobytes(),
+                                  raw=True)
+    a = random_int((m, k), 0, 40, np.uint8)
+    b = random_int((k, n), -30, 30, np.int8)
+    scale = to_half(np.random.uniform(0.001, 0.01, n).astype(np.float32))
+    bias = to_half(np.random.standard_normal(n).astype(np.float32))
+    nodes = [helper.make_node("MatMulInteger", ["a", "b"], ["acc"]),
+             helper.make_node("Cast", ["acc"], ["acc_h"], to=half),
+             helper.make_node("Mul", ["acc_h", "scale"], ["y0"]),
+             helper.make_node("Add", ["y0", "bias"], ["y_h"]),
+             helper.make_node("Cast", ["y_h"], ["y"], to=TensorProto.FLOAT)]
+    inits = [numpy_helper.from_array(b, "b"), const(scale, "scale"), const(bias, "bias")]
+    graph = helper.make_graph(nodes, name, [helper.make_tensor_value_info("a", TensorProto.UINT8, [m, k])],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, [m, n])], inits)
+    model = helper.make_model(graph, producer_name="github.com/opencv/opencv_extra",
+                              opset_imports=[helper.make_opsetid("", 13)], ir_version=7)
+    onnx.checker.check_model(model)
+    onnx.save(model, os.path.join("models", name + ".onnx"))
+
+    s = matmul_integer_ref(a, b, 0, 0).astype(np.float32)
+    assert np.abs(s).max() < 65504 and (to_half(s) != s).any()
+    y = to_half(s) * scale + bias
+    np.save(os.path.join("data", "input_" + name), a)
+    np.save(os.path.join("data", "output_" + name), y)
+    print(name, "input", a.shape, "output", y.shape, "numpy reference only")
+
 # the MatMulInteger fusion: dequantization and the attention head split fold into one MatMulInt8
 np.random.seed(2)
 generate_matmul_integer_head_split("matmulinteger_fusion_head_split", (2, 5, 40), 64, [2, 5, 4, 16])
@@ -1024,3 +1065,8 @@ generate_matmul_integer_head_split("matmulinteger_head_split_block", (1, 577, 76
 # Reshape and Transpose stay
 generate_matmul_integer_head_split("matmulinteger_fusion_head_split_allowzero", (2, 5, 40), 64, [2, 5, 4, 16],
                                    allowzero=1)
+# a Cast to FLOAT16 or BFLOAT16 folds in as well, and the fused kernel rounds the sum as the Cast does; 7 rows
+# and 40 columns leave partial row and column blocks
+np.random.seed(3)
+generate_matmul_integer_half_cast("matmulinteger_fusion_cast_fp16", onnx.TensorProto.FLOAT16, 7, 24, 40)
+generate_matmul_integer_half_cast("matmulinteger_fusion_cast_bf16", onnx.TensorProto.BFLOAT16, 7, 24, 40)
