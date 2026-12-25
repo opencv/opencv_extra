@@ -5407,3 +5407,120 @@ def generate_const_input_block_layout_models():
          [], np.sqrt((windows ** 2).sum(axis=-1)))
 
 generate_const_input_block_layout_models()
+
+def generate_loop_models():
+    # Loop and Scan keep their state in separate buffers. The expected values are computed in the test.
+    f32, i64, boolean = TensorProto.FLOAT, TensorProto.INT64, TensorProto.BOOL
+    node, info = helper.make_node, helper.make_tensor_value_info
+
+    def save(name, nodes, inputs, outputs, shape=(3, 4)):
+        constants = {"one": np.float32(1), "two": np.float32(2), "true": np.bool_(True),
+                     "two_i": np.int64(2), "three": np.int64(3), "zeros": np.zeros(4, np.float32),
+                     "limit": np.int64(1000), "low": np.float32(-10), "high": np.float32(10),
+                     "halves": np.full((3, 4), 0.5, np.float32), "zero_i": np.int64(0),
+                     "weights": 2 * np.eye(8, dtype=np.float32).reshape(8, 8, 1, 1),
+                     "axis": np.array([0], np.int64), "pads": np.array([0, 0, 1, 1] * 2, np.int64)}
+        def used_names(nodes):
+            graphs = [a.g for n in nodes for a in n.attribute if a.type == onnx.AttributeProto.GRAPH]
+            return {i for n in nodes for i in n.input}.union(*(used_names(g.node) for g in graphs))
+        used = used_names(nodes)
+        graph = helper.make_graph(nodes, name, inputs, [info(o, f32, shape if o != "u" else (1, 8, 3, 4)) for o in outputs],
+                                  initializer=[numpy_helper.from_array(np.array(v), k)
+                                               for k, v in constants.items() if k in used])
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+        model.ir_version = 8
+        onnx.save(model, "models/" + name + ".onnx")
+        print("wrote", name)
+
+    def loop(count, state, output, nodes, shape=(3, 4), p="", i_shape=()):
+        # p is a prefix for the names in a nested loop.
+        if not any(p + "cond_out" in n.output for n in nodes):
+            nodes = [node("Identity", [p + "cond"], [p + "cond_out"])] + nodes
+        body = helper.make_graph(nodes, p + "body",
+                                 [info(p + "i", i64, i_shape), info(p + "cond", boolean, []), info(p + "v", f32, shape)],
+                                 [info(p + "cond_out", boolean, []), info(p + "v_out", f32, shape)])
+        return node("Loop", [count, "true", state], [output], body=body)
+
+    x, n = info("x", f32, [3, 4]), info("n", i64, [])
+    add_one = [node("Add", ["v", "one"], ["v_out"])]
+    double = node("Mul", ["x", "two"], ["a"])
+    # These nodes take the buffer of "a" once it is free.
+    after = [node("Sub", ["x", "one"], ["b"]), node("Mul", ["b", "b"], ["z"])]
+
+    # y = x[0] + x[1] + x[2]
+    save("loop_iteration_index",
+         [loop("three", "zeros", "y", [node("Gather", ["x", "i"], ["row"], axis=0),
+                                       node("Add", ["v", "row"], ["v_out"])], (4,))], [x], ["y"], (4,))
+    # The same, but the iteration number is declared with the shape [1].
+    save("loop_iteration_index_1d",
+         [loop("three", "zeros", "y", [node("Gather", ["x", "i"], ["rows"], axis=0),
+                                       node("Squeeze", ["rows", "axis"], ["row"]),
+                                       node("Add", ["v", "row"], ["v_out"])], (4,), i_shape=(1,))], [x], ["y"], (4,))
+    # a = 2 * x is used by the loop and after it.
+    save("loop_state_used_after", [double, loop("n", "a", "l", add_one), node("Add", ["l", "a"], ["y"])],
+         [x, n], ["y"])
+    # The loop output is a graph output, and the buffer of its initial state is used again.
+    save("loop_state_buffer_reused", [double, loop("n", "a", "y", add_one)] + after, [x, n], ["y", "z"])
+
+    # The condition of the next iteration is computed from the iteration number.
+    save("loop_computed_condition",
+         [double, loop("n", "a", "y", add_one + [node("Less", ["i", "limit"], ["less"]),
+                                                 node("And", ["cond", "less"], ["cond_out"])])], [x, n], ["y"])
+
+    def branch(nodes, output, shape=(3, 4)):
+        return helper.make_graph(nodes, output, [], [info(output, f32, shape)])
+
+    # 'If' gives the next state of the loop: the same values for i < 2, then a constant.
+    save("loop_if_state",
+         [double, loop("n", "a", "y", [
+             node("Less", ["i", "two_i"], ["less"]),
+             node("If", ["less"], ["v_out"],
+                  then_branch=branch([node("Clip", ["v", "low", "high"], ["then_out"])], "then_out"),
+                  else_branch=branch([node("Identity", ["halves"], ["else_out"])], "else_out"))])], [x, n], ["y"])
+
+    # One branch gives a constant, which must keep its values when the other branch runs.
+    save("if_constant",
+         [node("Less", ["zero_i", "n"], ["positive"]),
+          node("If", ["positive"], ["a"],
+               then_branch=branch([node("Identity", ["halves"], ["then_out"])], "then_out"),
+               else_branch=branch([node("Neg", ["x"], ["else_out"])], "else_out")),
+          node("Mul", ["a", "two"], ["y"])], [x, n], ["y"])
+
+    # "a" is used only by a loop inside of 'If', but on every iteration of the outer loop.
+    save("loop_nested_capture",
+         [double, loop("n", "x", "y", [
+             node("Less", ["i", "limit"], ["less"]),
+             node("If", ["less"], ["w"],
+                  then_branch=branch([loop("three", "a", "then_out",
+                                           [node("Add", ["in_v", "one"], ["in_v_out"])], p="in_")], "then_out"),
+                  else_branch=branch([node("Identity", ["v"], ["else_out"])], "else_out")),
+             node("Add", ["v", "w"], ["v_out"])])], [x, n], ["y"])
+
+    # Convolution works in block layout. It gives 2 * x here, "u" is the output of Loop or If.
+    image = (1, 8, 3, 4)
+    x4 = info("x", f32, image)
+    transpose = node("Transpose", ["u"], ["y"], perm=[0, 2, 3, 1])
+    save("loop_conv", [loop("n", "x", "u", [node("Conv", ["v", "weights"], ["v_out"])], image), transpose],
+         [x4, n], ["u", "y"], (1, 3, 4, 8))
+    save("if_conv", [node("Less", ["zero_i", "n"], ["positive"]),
+                     node("If", ["positive"], ["u"],
+                          then_branch=branch([node("Conv", ["x", "weights"], ["then_out"])], "then_out", image),
+                          else_branch=branch([node("Neg", ["x"], ["else_out"])], "else_out", image)), transpose],
+         [x4, n], ["u", "y"], (1, 3, 4, 8))
+
+    save("conv_pad", [node("Conv", ["x", "weights"], ["u"]), node("Pad", ["u", "pads"], ["y"])], [x4], ["y"], (1, 8, 5, 6))
+    # Both branches give block layout.
+    save("if_conv_pad", [node("Less", ["zero_i", "n"], ["positive"]),
+                         node("If", ["positive"], ["u"],
+                              then_branch=branch([node("Conv", ["x", "weights"], ["then_out"])], "then_out", image),
+                              else_branch=branch([node("MaxPool", ["x"], ["else_out"], kernel_shape=[1, 1])],
+                                                 "else_out", image)),
+                         node("Pad", ["u", "pads"], ["y"])], [x4, n], ["u", "y"], (1, 8, 5, 6))
+
+    body = helper.make_graph([node("Add", ["v", "row"], ["v_out"])], "body",
+                             [info("v", f32, [3, 4]), info("row", f32, [4])], [info("v_out", f32, [3, 4])])
+    save("scan_state_buffer_reused",
+         [double, node("Scan", ["a", "rows"], ["y"], body=body, num_scan_inputs=1)] + after,
+         [x, info("rows", f32, ["n", 4])], ["y", "z"])
+
+generate_loop_models()
