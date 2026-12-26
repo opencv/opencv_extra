@@ -5316,3 +5316,94 @@ def generate_duplicate_initializer_model():
     print("wrote", name)
 
 generate_duplicate_initializer_model()
+
+def generate_split_default_axis_models():
+    # Split without an axis attribute: ONNX splits along axis 0 by default.
+    # torch.onnx.export always writes the axis, so these graphs are built by hand.
+    # The outputs are concatenated in a different order or along another axis,
+    # so the test output differs from the input and from a split along axis 1.
+
+    # Two equal parts of a [2, 4, 6] input, concatenated along the last axis: [1, 4, 12].
+    name = "split_default_axis"
+    x = np.arange(2 * 4 * 6, dtype=np.float32).reshape(2, 4, 6)
+    nodes = [helper.make_node("Split", ["x"], ["a", "b"]),
+             helper.make_node("Concat", ["a", "b"], ["y"], axis=2)]
+    y = np.concatenate(np.split(x, 2, axis=0), axis=2)
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y)
+    print("wrote", name)
+
+    # Sizes [1, 3] from the 'split' input on a [4, 6] input, concatenated in reverse order: rows 1, 2, 3, 0.
+    name = "split_default_axis_sizes"
+    x = np.arange(4 * 6, dtype=np.float32).reshape(4, 6)
+    nodes = [helper.make_node("Split", ["x", "sizes"], ["a", "b"]),
+             helper.make_node("Concat", ["b", "a"], ["y"], axis=0)]
+    a, b = np.split(x, [1], axis=0)
+    y = np.concatenate([b, a], axis=0)
+    graph = helper.make_graph(nodes, name,
+                              [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(x.shape))],
+                              [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(y.shape))],
+                              initializer=[numpy_helper.from_array(np.array([1, 3], dtype=np.int64), "sizes")])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 13)])
+    model.ir_version = 8
+    onnx.save(model, "models/" + name + ".onnx")
+    np.save("data/input_%s.npy" % name, x)
+    np.save("data/output_%s.npy" % name, y)
+    print("wrote", name)
+
+generate_split_default_axis_models()
+
+def generate_const_input_block_layout_models():
+    # y = x + Op(P), where P is an initializer: the op has only constant inputs, so
+    # constant folding runs it on the plain constant tensor. Conv, ConvTranspose,
+    # MaxPool and LpPool expect block layout there. The references are computed in numpy.
+    rng = np.random.default_rng(0)
+    P = rng.standard_normal((1, 2, 4, 4)).astype(np.float32)
+
+    def save(name, nodes, initializers, c):
+        x = rng.standard_normal(c.shape).astype(np.float32)
+        graph = helper.make_graph(nodes + [helper.make_node("Add", ["x", "c"], ["y"])], name,
+                                  [helper.make_tensor_value_info("x", TensorProto.FLOAT, list(c.shape))],
+                                  [helper.make_tensor_value_info("y", TensorProto.FLOAT, list(c.shape))],
+                                  initializer=[numpy_helper.from_array(P, "P")] + initializers)
+        model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 18)])
+        model.ir_version = 8
+        onnx.save(model, "models/" + name + ".onnx")
+        np.save("data/input_%s.npy" % name, x)
+        np.save("data/output_%s.npy" % name, x + c)
+        print("wrote", name)
+
+    # Conv 3x3 with padding 1: 2 -> 3 channels.
+    W = rng.standard_normal((3, 2, 3, 3)).astype(np.float32)
+    Pp = np.pad(P, ((0, 0), (0, 0), (1, 1), (1, 1)))
+    c = np.zeros((1, 3, 4, 4), np.float32)
+    for i in range(4):
+        for j in range(4):
+            c[0, :, i, j] = np.einsum("ckl,ockl->o", Pp[0, :, i:i + 3, j:j + 3], W)
+    save("conv_const_input",
+         [helper.make_node("Conv", ["P", "W"], ["c"], kernel_shape=[3, 3], pads=[1, 1, 1, 1])],
+         [numpy_helper.from_array(W, "W")], c)
+
+    # ConvTranspose 2x2 with stride 2: 2 -> 3 channels, 4x4 -> 8x8.
+    W = rng.standard_normal((2, 3, 2, 2)).astype(np.float32)
+    c = np.einsum("cij,coab->oiajb", P[0], W).reshape(1, 3, 8, 8)
+    save("conv_transpose_const_input",
+         [helper.make_node("ConvTranspose", ["P", "W"], ["c"], kernel_shape=[2, 2], strides=[2, 2])],
+         [numpy_helper.from_array(W, "W")], c)
+
+    # MaxPool and LpPool (p = 2), 2x2 windows with stride 2: 4x4 -> 2x2.
+    windows = P.reshape(1, 2, 2, 2, 2, 2).transpose(0, 1, 2, 4, 3, 5).reshape(1, 2, 2, 2, 4)
+    save("maxpool_const_input",
+         [helper.make_node("MaxPool", ["P"], ["c"], kernel_shape=[2, 2], strides=[2, 2])],
+         [], windows.max(axis=-1))
+    save("lppool_const_input",
+         [helper.make_node("LpPool", ["P"], ["c"], kernel_shape=[2, 2], strides=[2, 2], p=2)],
+         [], np.sqrt((windows ** 2).sum(axis=-1)))
+
+generate_const_input_block_layout_models()
