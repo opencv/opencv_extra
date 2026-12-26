@@ -3460,6 +3460,57 @@ def generate_resize_1d_linear(name="resize_1d_linear"):
 
 generate_resize_1d_linear()
 
+def generate_resize_1d_scales(name="resize_1d_scales"):
+    # Rank-3 (N,C,W) Resize with constant scales [1, 1, 2] and linear mode, as exported
+    # by PyTorch for nn.Upsample(scale_factor=2, mode='linear') on 1-D data.
+    # Load-only model, no reference data.
+    scales = onnx.numpy_helper.from_array(np.array([1, 1, 2], dtype=np.float32), "scales")
+    resize = onnx.helper.make_node("Resize", ["x", "", "scales"], ["y"], mode="linear")
+
+    X = onnx.helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, 2, 5])
+    Y = onnx.helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, 2, 10])
+    graph = onnx.helper.make_graph([resize], "g", [X], [Y], [scales])
+    model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)])
+    model.ir_version = 7
+    onnx.checker.check_model(model)
+    onnx.save(model, "models/{}.onnx".format(name))
+
+generate_resize_1d_scales()
+
+def generate_resize_1d_after_conv1d(name="resize_1d_after_conv1d"):
+    # Conv1d followed by a rank-3 (N,C,W) Resize with constant scales [1, 1, 2], linear mode
+    # and antialias=1. The Conv1d output can reach Resize in block layout, so this checks
+    # that the 1-D Resize also works on the result of a Conv1d.
+    np.random.seed(0x12345)
+    Cin, Cout, W = 4, 8, 9
+    x = np.random.randn(1, Cin, W).astype(np.float32)
+    w = (np.random.randn(Cout, Cin, 3) * 0.5).astype(np.float32)
+    b = (np.random.randn(Cout) * 0.1).astype(np.float32)
+
+    weight = onnx.numpy_helper.from_array(w, "conv_w")
+    bias = onnx.numpy_helper.from_array(b, "conv_b")
+    scales = onnx.numpy_helper.from_array(np.array([1, 1, 2], dtype=np.float32), "scales")
+    conv = onnx.helper.make_node("Conv", ["x", "conv_w", "conv_b"], ["c"],
+                                 kernel_shape=[3], pads=[1, 1])
+    resize = onnx.helper.make_node("Resize", ["c", "", "scales"], ["y"], mode="linear", antialias=1)
+
+    X = onnx.helper.make_tensor_value_info("x", TensorProto.FLOAT, [1, Cin, W])
+    Y = onnx.helper.make_tensor_value_info("y", TensorProto.FLOAT, [1, Cout, 2 * W])
+    graph = onnx.helper.make_graph([conv, resize], name, [X], [Y], [weight, bias, scales])
+    model = onnx.helper.make_model(graph, producer_name=name,
+                                   opset_imports=[onnx.helper.make_opsetid("", 18)])
+    model.ir_version = 9
+    onnx.checker.check_model(model)
+    onnx.save(model, "models/{}.onnx".format(name))
+
+    import onnxruntime as ort
+    sess = ort.InferenceSession("models/{}.onnx".format(name))
+    out = sess.run(["y"], {"x": x})[0]
+    np.save("data/input_{}.npy".format(name), x)
+    np.save("data/output_{}.npy".format(name), out)
+
+generate_resize_1d_after_conv1d()
+
 def generate_resize_no_scales(name="resize_no_scales"):
     # Resize carrying the data input only. roi/scales/sizes are all optional in
     # the operator schema, so this passes onnx.checker, but the importer resolved
