@@ -11,6 +11,7 @@ def save_case(name, x, w, bias, save_data=True, pre_op=None):
     h = x
     nodes = []
     mm_in = "X"
+    scale = []
     if pre_op == "Relu":
         h = np.maximum(x, 0)
         nodes.append(helper.make_node("Relu", ["X"], ["H"], name="relu"))
@@ -18,6 +19,11 @@ def save_case(name, x, w, bias, save_data=True, pre_op=None):
     elif pre_op == "Squeeze":
         h = np.squeeze(x)
         nodes.append(helper.make_node("Squeeze", ["X"], ["H"], name="squeeze"))
+        mm_in = "H"
+    elif pre_op == "Mul":
+        scale = [numpy_helper.from_array(np.float32(0.75), "scale")]
+        h = x * np.float32(0.75)
+        nodes.append(helper.make_node("Mul", ["X", "scale"], ["H"], name="mul"))
         mm_in = "H"
     elif pre_op is not None:
         raise ValueError(f"unsupported pre_op: {pre_op}")
@@ -30,7 +36,7 @@ def save_case(name, x, w, bias, save_data=True, pre_op=None):
         name,
         [helper.make_tensor_value_info("X", TensorProto.FLOAT, list(x.shape))],
         [helper.make_tensor_value_info("Y", TensorProto.FLOAT, list(y.shape))],
-        initializer=[numpy_helper.from_array(w, "W"), numpy_helper.from_array(bias, "B")],
+        initializer=[numpy_helper.from_array(w, "W"), numpy_helper.from_array(bias, "B")] + scale,
     )
     model = helper.make_model(
         graph,
@@ -72,3 +78,7 @@ save_case("matmul_add_bias_1d_rank_unknown", uniform(1, 3, 8), uniform(8, 6), un
 # [1, 1, N] bias on a MatMul fed by Relu on a 2-D input: the output gets 3 dimensions, and the input rank is not
 # known when the graph is fused, so the rewrite must skip it. No data is saved.
 save_case("matmul_add_bias_rank_after_relu", uniform(3, 8), uniform(8, 6), uniform(1, 1, 6), save_data=False, pre_op="Relu")
+
+# For Test_ONNX_layers.MatMulScaledConstBBroadcastBias3D instead: with a constant 3-D weight the MatMul is not
+# rewritten, and takes the scale of its input as alpha and the [1, 1, N] bias.
+save_case("matmul_scaled_constb_bias3d", uniform(3, 7, 16), uniform(1, 16, 24), uniform(1, 1, 24), pre_op="Mul")
