@@ -874,3 +874,24 @@ generate_matmul_integer("matmulinteger_a_zp_per_row", (11, 23), np.int8,
 generate_matmul_integer("matmulinteger_a_zp_per_row_nd", (2, 3, 5, 17), np.uint8,
                         random_int((3, 17, 7), 0, 255, np.uint8),
                         a_zp=random_int((2, 1, 5, 1), 100, 160, np.uint8), b_zp=np.uint8(130))
+
+# MaxPool with a dequantized (float) input and no QuantizeLinear after it, like in YOLO's SPPF block
+name = "quantized_maxpool_float_output"
+pool = dict(kernel_shape=[5, 5], strides=[1, 1], pads=[2, 2, 2, 2])
+graph = onnx.helper.make_graph(
+    [onnx.helper.make_node("QuantizeLinear", ["x", "s", "z"], ["q"]),
+     onnx.helper.make_node("DequantizeLinear", ["q", "s", "z"], ["d"]),
+     onnx.helper.make_node("MaxPool", ["d"], ["p1"], **pool),
+     onnx.helper.make_node("MaxPool", ["p1"], ["p2"], **pool),
+     onnx.helper.make_node("Concat", ["p1", "p2"], ["y"], axis=1)],
+    name,
+    [onnx.helper.make_tensor_value_info("x", onnx.TensorProto.FLOAT, [1, 3, 10, 12])],
+    [onnx.helper.make_tensor_value_info("y", onnx.TensorProto.FLOAT, [1, 6, 10, 12])],
+    [onnx.numpy_helper.from_array(np.float32(0.02), "s"), onnx.numpy_helper.from_array(np.uint8(128), "z")])
+model = onnx.helper.make_model(graph, opset_imports=[onnx.helper.make_opsetid("", 13)], ir_version=8)
+model_path = os.path.join("models", name + ".onnx")
+onnx.save(model, model_path)
+input = np.random.default_rng(0).uniform(-2, 2, (1, 3, 10, 12)).astype(np.float32)
+output = rt.InferenceSession(model_path, None).run(None, {"x": input})[0]
+np.save(os.path.join("data", "input_" + name), input)
+np.save(os.path.join("data", "output_" + name), output)
