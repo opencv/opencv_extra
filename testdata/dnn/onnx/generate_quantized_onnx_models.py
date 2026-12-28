@@ -1232,5 +1232,27 @@ def generate_qdq_fusion_models():
             outputs=[("y", F32, [1, 4, 3, 3])],
         )
 
+    # 14. qdq_conv_grouped_kg12: 2 groups of 12 channels (Kg > 8, Kg % 8 != 0) must not fuse to Conv2Int8
+    save_qdq(
+        "qdq_conv_grouped_kg12",
+        nodes=[
+            helper.make_node("QuantizeLinear", ["x", "x_sc"], ["x_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["x_q", "x_sc"], ["x_dq"]),
+            helper.make_node("DequantizeLinear", ["w_q", "w_sc"], ["w_dq"]),
+            helper.make_node("Conv", ["x_dq", "w_dq", "b"], ["c_out"], group=2, pads=[1, 1, 1, 1]),
+            helper.make_node("QuantizeLinear", ["c_out", "y_sc"], ["y_q"], output_dtype=I8),
+            helper.make_node("DequantizeLinear", ["y_q", "y_sc"], ["y"]),
+        ],
+        inits=[
+            ("x_sc", f32(0.04)),
+            ("w_q", formula_s8((24, 2, 3, 3), 41)),
+            ("w_sc", f32(0.015)),
+            ("b", f32([0.05 * (i - 10) for i in range(24)], (24,))),
+            ("y_sc", f32(0.08)),
+        ],
+        inputs=[("x", F32, [1, 4, 5, 5])],
+        outputs=[("y", F32, [1, 24, 5, 5])],
+    )
+
 
 generate_qdq_fusion_models()
