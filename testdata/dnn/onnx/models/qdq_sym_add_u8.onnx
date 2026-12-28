@@ -1,0 +1,40 @@
+B:с
+
+a
+sca_q"QuantizeLinear
+!
+a_q
+sca_dq"DequantizeLinear
+
+b
+scb_q"QuantizeLinear
+!
+b_q
+scb_dq"DequantizeLinear
+
+a_dq
+b_dqs_out"Add
+ 
+s_out
+scy_q"QuantizeLinear
+
+y_q
+scy"DequantizeLinearqdq_sym_add_u8*BscJмлL=Z
+a
+
+
+
+
+Z
+b
+
+
+
+
+b
+y
+
+
+
+
+
